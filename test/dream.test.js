@@ -643,19 +643,20 @@ if (a === "api" && c === "/api/model") say(${JSON.stringify([{ ...CATALOG[0], li
 else if (a === "api") say([])
 else if (a === "debug") say([{ id: "${core.DREAM_AGENT}" }])
 else if (a === "run") {
+  // As the real one does: it goes by $PWD before the directory it was started in.
+  process.chdir(process.env.PWD ?? process.cwd())
   const log = process.env.FAKE_LOG
   const n = fs.existsSync(log) ? fs.readFileSync(log, "utf8").trim().split("\\n").length + 1 : 1
   const sessionID = "ses_dream_" + n
   fs.appendFileSync(log, JSON.stringify({ sessions: fs.readdirSync("sessions").sort(), prompt: fs.readFileSync(0, "utf8") }) + "\\n")
-  if (!process.env.FAKE_QUIET) {
-    fs.appendFileSync("store/global/MEMORY.md", "- The deploy lesson from pass " + n + ".\\n")
-    fs.writeFileSync("report.md", "Add the lesson from pass " + n + "\\n\\nAdded: global/MEMORY.md, from the transcripts.\\n")
-  }
+  const mode = process.env.FAKE_MODE
+  if (!mode) fs.appendFileSync("store/global/MEMORY.md", "- The deploy lesson from pass " + n + ".\\n")
+  if (mode !== "lost") fs.writeFileSync("report.md", mode ? "Change nothing\\n\\nRead the transcripts; the store holds up.\\n" : "Add the lesson from pass " + n + "\\n\\nAdded: global/MEMORY.md, from the transcripts.\\n")
   const db = new Database(process.env.OPENCODE_DB)
   db.prepare("INSERT INTO session_v2 VALUES (?, ?, ?, ?, ?, ?, ?, ?)").run(sessionID, "dream", process.cwd(), "${core.DREAM_AGENT}", null, Date.now(), Date.now(), 0.5)
   db.prepare("INSERT INTO session_message VALUES (?, ?, ?, ?, ?, ?)").run("msg_" + sessionID, sessionID, "assistant", 0, Date.now(), JSON.stringify({ model: { providerID: "anthropic", id: "claude-opus-5-5" }, content: [] }))
   db.close()
-  say({ type: "text", sessionID, part: { text: "Add the lesson from pass " + n } })
+  say({ type: "text", sessionID, part: { text: mode === "lost" ? "I couldn't do this review: none of the input files are reachable." : "Add the lesson from pass " + n } })
 } else process.exit(9)
 `,
     { mode: 0o755 },
@@ -665,7 +666,7 @@ else if (a === "run") {
   // the store holds, and a note from a session only opencode 1 recorded.
   const DAYS = ["2026-03-01", "2026-03-02", "2026-03-03", "2026-03-04", "2026-03-05"].map((d) => Date.parse(`${d}T12:00:00Z`))
   const MODEL = ["--model", "anthropic/claude-opus-5-5"]
-  const setup = ({ quiet = false } = {}) => {
+  const setup = ({ mode = "" } = {}) => {
     const dir = fs.mkdtempSync(path.join(root, "case-"))
     const mem = path.join(dir, "mem")
     fs.mkdirSync(path.join(mem, "user"), { recursive: true })
@@ -696,7 +697,7 @@ else if (a === "run") {
         const r = spawnSync("bun", ["src/cli.js", "dream", ...args], {
           cwd: path.join(import.meta.dir, ".."),
           encoding: "utf8",
-          env: { ...process.env, MARGINALIA_DIR: mem, MARGINALIA_OPENCODE: fake, OPENCODE_DB: file, FAKE_LOG: log, ...(quiet ? { FAKE_QUIET: "1" } : {}) },
+          env: { ...process.env, MARGINALIA_DIR: mem, MARGINALIA_OPENCODE: fake, OPENCODE_DB: file, FAKE_LOG: log, FAKE_MODE: mode },
         })
         return { code: r.status, out: r.stdout + r.stderr }
       },
@@ -762,7 +763,7 @@ else if (a === "run") {
   }, 120_000)
 
   test("a batch that changes nothing still counts as read", () => {
-    const t = setup({ quiet: true })
+    const t = setup({ mode: "quiet" })
     const started = Date.now()
     const before = t.index()
     const r = t.run(...MODEL, "--max-kb", "1", "--yes")
@@ -772,6 +773,22 @@ else if (a === "run") {
     expect(t.runs().flatMap((x) => x.sessions)).toEqual(["ses_1", "ses_2", "ses_3", "ses_4", "ses_5"])
     expect(Date.parse(t.state().lastRun)).toBeGreaterThanOrEqual(started)
     expect(t.run(...MODEL, "--yes").out).toContain("Nothing to do.")
+  }, 120_000)
+
+  test("a run that writes no report did not do the work, and its sessions do not count as read", () => {
+    const t = setup({ mode: "lost" })
+    const before = t.index()
+    const r = t.run(...MODEL, "--max-kb", "1", "--yes")
+    expect(r.code).toBe(1)
+    expect(r.out).not.toContain("No changes")
+    expect(r.out).toContain("these sessions do not count as read")
+    expect(r.out).toContain("report.md is missing")
+    expect(r.out).toContain(`The model's last words: "I couldn't do this review: none of the input files are reachable."`)
+    expect(t.index()).toBe(before)
+    // Asked again twice, as for any failed check, and no batch after it was started.
+    expect(t.runs().map((x) => x.sessions[0])).toEqual(["ses_1", "ses_1", "ses_1"])
+    expect(t.state()).toBeNull()
+    expect(t.run("--dry-run").out).toContain("No dream has run on this store")
   }, 120_000)
 
   test("asks first, and where there is no terminal to ask on, runs nothing", () => {

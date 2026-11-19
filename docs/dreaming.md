@@ -96,7 +96,7 @@ Ollama can also list "cloud" models that it forwards to ollama.com. Those are sp
 
 Containment matters too, because transcripts include whatever the agent read on the web. The dream runs as a hidden `marginalia-dream` agent that the server plugin registers. Every action is denied except reading files and editing its own checkout of the store, so it has no shell, network, subagents, MCP or memory tools.
 
-The check afterwards refuses anything but `.md` files in the store's existing directories, lints every entry the model wrote, and refuses a result that removes more than half the store. Entries the model wrote record it as their author, with its session.
+The check afterwards refuses anything but `.md` files in the store's existing directories, lints every entry the model wrote, and refuses a result that removes more than half the store. It also wants the model's report, even when nothing changed: a run that leaves none did not do the work, so nothing is applied and its sessions are read again next time. Entries the model wrote record it as their author, with its session.
 
 ## Cost and scheduling
 

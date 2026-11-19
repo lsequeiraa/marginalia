@@ -512,7 +512,7 @@ function runAgent({ opencode, cwd, prompt, model, standalone, allowFree, session
   if (model) args.push("--model", model)
   if (standalone) args.push("--standalone")
   return new Promise((resolve) => {
-    const child = spawn(opencode, args, { cwd, env: opencodeEnv(allowFree), stdio: ["pipe", "pipe", "pipe"] })
+    const child = spawn(opencode, args, { cwd, env: opencodeEnv(cwd, allowFree), stdio: ["pipe", "pipe", "pipe"] })
     let sessionID = session ?? null
     let cost = 0
     let text = ""
@@ -554,11 +554,20 @@ function runAgent({ opencode, cwd, prompt, model, standalone, allowFree, session
   })
 }
 
-// For a private server (--standalone) this removes free models from the
-// catalog and from every fallback. The background server has its own
-// environment, so it is the checks around each run that cover that case. Left
-// off when free models are allowed, or the chosen one would vanish with them.
-const opencodeEnv = (allowFree = false) => (allowFree ? { ...process.env } : { ...process.env, OPENCODE_DISABLE_FREE_MODELS: "1" })
+// The environment opencode is started with, in `cwd`.
+//
+// PWD is set because `opencode run` goes by it before the directory it was
+// started in (it changes to $PWD first; read in its source and measured on
+// 2.3.0). A child inherits PWD from this process, so without this the session
+// runs wherever `marginalia` was typed, not in the dream's run directory, and
+// finds none of its files.
+//
+// For a private server (--standalone) OPENCODE_DISABLE_FREE_MODELS removes
+// free models from the catalog and from every fallback. The background server
+// has its own environment, so it is the checks around each run that cover that
+// case. Left off when free models are allowed, or the chosen one would vanish
+// with them.
+const opencodeEnv = (cwd, allowFree = false) => ({ ...process.env, PWD: cwd, ...(allowFree ? {} : { OPENCODE_DISABLE_FREE_MODELS: "1" }) })
 
 // A GET against the opencode server's API. Written to a file, not read from a
 // pipe: opencode truncates piped output at 128KiB, and a model catalog with
@@ -571,7 +580,7 @@ async function apiGet({ opencode, cwd, standalone, allowFree, path: route }) {
   try {
     const r = spawnSync(opencode, ["api", "get", route, ...(standalone ? ["--standalone"] : [])], {
       cwd,
-      env: opencodeEnv(allowFree),
+      env: opencodeEnv(cwd, allowFree),
       stdio: ["ignore", fd.fd, "pipe"],
       encoding: "utf8",
     })
@@ -594,7 +603,7 @@ async function modelCatalog(input) {
 }
 
 function agentAvailable({ opencode, cwd, standalone, allowFree }) {
-  const r = sh(opencode, ["debug", "agents", ...(standalone ? ["--standalone"] : [])], { cwd, env: opencodeEnv(allowFree) })
+  const r = sh(opencode, ["debug", "agents", ...(standalone ? ["--standalone"] : [])], { cwd, env: opencodeEnv(cwd, allowFree) })
   if (!r.ok) return { ok: false, why: r.err || "opencode debug agents failed" }
   try {
     const list = JSON.parse(r.out.slice(r.out.indexOf("[")))
@@ -1094,8 +1103,16 @@ export async function dream(options = {}) {
         }
         return after
       }
-      let after = await stampAll()
-      let verdict = core.checkDream(before, after)
+      // Its report is how a run is known to have done the work. A model that
+      // could not reach its inputs changes nothing and writes none, and that
+      // must not pass for a store that needed no changes.
+      const check = async () => {
+        const verdict = core.checkDream(before, await stampAll())
+        if (!((await store.read(path.join(runDir, "report.md"))) ?? "").trim())
+          verdict.errors.push("report.md is missing. Write it even when nothing needed changing: without it this run does not count as done.")
+        return verdict
+      }
+      let verdict = await check()
       for (let round = 0; verdict.errors.length && round < DEFAULTS.fixRounds; round++) {
         log(`The result fails ${verdict.errors.length} ${verdict.errors.length === 1 ? "check" : "checks"}; asking for a fix…`)
         run = await runAgent({
@@ -1110,12 +1127,12 @@ export async function dream(options = {}) {
         })
         cost += run.cost
         if (run.errors.length) return failed(run)
-        after = await stampAll()
-        verdict = core.checkDream(before, after)
+        verdict = await check()
       }
       if (verdict.errors.length) {
-        log("The dream's result still fails its checks, so it was not applied:")
+        log("The dream's result still fails its checks, so it was not applied, and these sessions do not count as read:")
         for (const e of verdict.errors) log(`  - ${e}`)
+        if (run.text.trim()) log(`The model's last words: ${quote(run.text, 600)}`)
         log(`Its workspace is kept for inspection: ${runDir} (branch ${branch}).`)
         return 1
       }
@@ -1178,7 +1195,7 @@ export async function dream(options = {}) {
         removeTree()
         mem("branch", "-D", branch)
         if (!options.keep) await fs.rm(runDir, { recursive: true, force: true })
-        await finish(report || "No changes.")
+        await finish(report)
         log(`No changes: the store already holds up against these sessions.${costLine}`)
         continue
       }
@@ -1228,7 +1245,7 @@ export async function dream(options = {}) {
       await finish(report)
 
       log("")
-      log(report || `dream: ${title}`)
+      log(report)
       log("")
       log(`Applied as ${sha} (${verdict.changed.length} ${verdict.changed.length === 1 ? "file" : "files"})${costLine}.`)
       log(`Undo: git -C ${MEM} revert ${head === base ? "" : "-m 1 "}${sha}`)
