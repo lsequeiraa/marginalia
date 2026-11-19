@@ -144,10 +144,17 @@ async function version() {
 
 const DREAM_HELP = `marginalia dream: review memory against recent sessions, with hindsight
 
-Reads the transcripts of recent opencode sessions beside the memory store and
-has a model correct what they got wrong, save what they missed and keep the top
-of each index for what every session should see. The result is checked, then
+Reads the transcripts of opencode sessions beside the memory store and has a
+model correct what they got wrong, save what they missed and keep the top of
+each index for what every session should see. The result is checked, then
 applied as one commit in the memory repository; git revert undoes it.
+
+It reads the sessions since the last dream: each one that wrote memory, or in
+which you said something. The first dream on a store reads every such session
+there is. What is too much for one model run is cut into batches, oldest first,
+each a model run and a commit of its own; a dream that stops partway goes on
+from there the next time. Before any model is called it says how much it is
+about to read and asks whether to go ahead. It reads opencode 2 sessions only.
 
 This sends your transcripts and memory to a model, through opencode, and costs
 what that model costs. The model is never a default: name it with --model. A
@@ -166,12 +173,14 @@ on another model the result is not applied.
   --allow-free-model let --model be a free model; its provider may keep and
                      train on your transcripts and memory
   --since <date>     sessions since this date (default: since the last dream,
-                     or the last ${DEFAULTS.days} days)
+                     or every session when there has been none)
   --days <n>         sessions from the last n days
-  --max-sessions <n> at most this many transcripts (default ${DEFAULTS.maxSessions})
-  --max-kb <n>       at most this much transcript text (default ${DEFAULTS.maxKB})
+  --max-kb <n>       transcript text in one batch, in KB (default ${DEFAULTS.maxKB})
+  --max-batches <n>  stop after this many batches; the next dream goes on
+  --yes              go ahead without asking (needed where there is no terminal)
   --standalone       run on a private opencode server instead of the background one
-  --dry-run          prepare the inputs and stop before calling the model
+  --dry-run          say what it would read, prepare the first batch's inputs,
+                     and stop before calling the model
   --keep             keep the run's workspace (it holds copies of transcripts)`
 
 function parseFlags(args) {
@@ -180,8 +189,8 @@ function parseFlags(args) {
     const m = /^--([a-z-]+)(?:=(.*))?$/.exec(args[i])
     if (!m) return { error: `unexpected argument "${args[i]}"` }
     const key = m[1].replace(/-([a-z])/g, (_, c) => c.toUpperCase())
-    if (["standalone", "dryRun", "keep", "help", "allowFreeModel"].includes(key)) flags[key] = true
-    else if (["since", "days", "model", "effort", "maxSessions", "maxKb"].includes(key)) {
+    if (["standalone", "dryRun", "keep", "help", "allowFreeModel", "yes"].includes(key)) flags[key] = true
+    else if (["since", "days", "model", "effort", "maxBatches", "maxKb"].includes(key)) {
       const value = m[2] ?? args[++i]
       if (value === undefined) return { error: `--${m[1]} needs a value` }
       flags[key] = value
@@ -204,7 +213,7 @@ async function runDream(args) {
     console.log(`--model is required: a dream sends your transcripts and memory to it.\n\n${DREAM_HELP}`)
     return 1
   }
-  for (const key of ["days", "maxSessions", "maxKb"])
+  for (const key of ["days", "maxBatches", "maxKb"])
     if (flags[key] !== undefined && !(Number(flags[key]) > 0)) {
       console.log(`--${key.replace(/[A-Z]/g, (c) => `-${c.toLowerCase()}`)} needs a positive number`)
       return 1
@@ -215,11 +224,12 @@ async function runDream(args) {
     days: number(flags.days),
     model: flags.model,
     effort: flags.effort,
-    maxSessions: number(flags.maxSessions),
+    maxBatches: number(flags.maxBatches),
     maxKB: number(flags.maxKb),
     standalone: flags.standalone,
     allowFreeModel: flags.allowFreeModel,
     dryRun: flags.dryRun,
+    yes: flags.yes,
     keep: flags.keep,
   })
 }

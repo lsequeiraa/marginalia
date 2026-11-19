@@ -3,8 +3,10 @@
 //
 // opencode 2 keeps sessions in `session_v2` and `session_message` (one JSON row
 // per message: user, assistant, synthetic, compaction, ...). Sessions recorded
-// by opencode 1 live on in the legacy `session` / `message` / `part` tables and
-// were never moved across, so lookups try v2 first and fall back to v1.
+// by opencode 1 are in the legacy `session` / `message` / `part` tables, and
+// not all of them were converted, so a lookup by id tries v2 first and falls
+// back to v1. Listing sessions and rendering transcripts, which is all a dream
+// does, read opencode 2's tables only.
 //
 // Runs under either Bun or Node: bun:sqlite and node:sqlite are mutually
 // exclusive built-ins, so the driver is selected at runtime.
@@ -86,14 +88,32 @@ export function firstUserText(db, id) {
 
 // ------------------------------------------------------------------ sessions
 
+// Whether this database has the tables opencode 2 records sessions in.
+export const hasSessions = (db) => hasTable(db, "session_v2") && hasTable(db, "session_message")
+
+// When the oldest session opencode 2 knows of was created (ms), or null.
+export function oldestSession(db) {
+  if (!hasTable(db, "session_v2")) return null
+  return db.prepare("SELECT min(time_created) AS t FROM session_v2").get()?.t ?? null
+}
+
+// Which of these sessions have messages a transcript can be made from. One
+// that opencode 1 recorded and nothing converted has none, like one deleted.
+export function readableSessions(db, ids) {
+  if (!hasTable(db, "session_message")) return new Set()
+  const has = db.prepare("SELECT 1 FROM session_message WHERE session_id = ? LIMIT 1")
+  return new Set(ids.filter((id) => has.get(id)))
+}
+
 /**
- * Sessions touched since `since` (ms), newest first, with what a dream needs to
- * decide which to read: how much the user said and what memory was written.
+ * Every session touched since `since` (ms), newest first, with what a dream
+ * needs to decide which to read: how much the user said and what memory was
+ * written.
  * @param {any} db
  * @param {number} since
- * @param {{ exclude?: (s: any) => boolean, limit?: number }} [options]
+ * @param {{ exclude?: (s: any) => boolean }} [options]
  */
-export function recentSessions(db, since, { exclude = () => false, limit = 500 } = {}) {
+export function recentSessions(db, since, { exclude = () => false } = {}) {
   if (!hasTable(db, "session_v2")) return []
   const rows = db
     .prepare(
@@ -101,10 +121,9 @@ export function recentSessions(db, since, { exclude = () => false, limit = 500 }
               (SELECT count(*) FROM session_message m WHERE m.session_id = s.id AND m.type = 'user') AS users
          FROM session_v2 s
         WHERE s.time_updated >= ?
-        ORDER BY s.time_updated DESC
-        LIMIT ?`,
+        ORDER BY s.time_updated DESC`,
     )
-    .all(since, limit)
+    .all(since)
   return rows
     .map((s) => ({
       id: s.id,
@@ -121,7 +140,8 @@ export function recentSessions(db, since, { exclude = () => false, limit = 500 }
 
 // Every memory tool call since `since` (ms), across all sessions. One scan of
 // the message table, narrowed by its time index; on a large database this is
-// the slow part of a dream, so callers keep the window short.
+// the slow part of a dream, and a first dream, whose window is everything,
+// waits most of a minute for it on ten gigabytes.
 export function memoryCalls(db, since) {
   if (!hasTable(db, "session_message")) return []
   const rows = db

@@ -104,11 +104,11 @@ Preallocate a scratch buffer instead of returning fresh arrays.
 A session writes memory in the moment, guessing what will matter. `marginalia dream` is the optional offline pass that checks those guesses with hindsight. It reads recent session transcripts beside the store, corrects notes that were wrong, saves what sessions learned but never wrote down, and merges duplicates.
 
 ```
-marginalia dream --dry-run                           # prepare the inputs, call no model
+marginalia dream --dry-run                           # say what it would read, call no model
 marginalia dream --model anthropic/claude-opus-5-5   # sessions since the last dream
 ```
 
-The result lands as one commit in the memory repo, so `git revert` undoes it. A dream sends your transcripts to the model you name, never to a default, and refuses free hosted tiers unless you opt in. [Dreaming](docs/dreaming.md) covers the flags, the model rules and how the run is contained.
+The first dream reads your whole history, in batches, so old notes get checked too. Every dream says how much it is about to read and asks before it calls a model. Each result lands as one commit in the memory repo, so `git revert` undoes it. A dream sends your transcripts to the model you name, never to a default, and refuses free hosted tiers unless you opt in. [Dreaming](docs/dreaming.md) covers what it reads, the flags, the model rules and how the run is contained.
 
 ## Where it lives
 
@@ -144,7 +144,7 @@ opencode 2.3 or later. The CLI needs Bun or Node 22.5 or later.
 ## Docs
 
 - [How it works](docs/how-it-works.md): the context budget, staleness, the linter, what it costs
-- [Dreaming](docs/dreaming.md): flags, which models it will use, containment
+- [Dreaming](docs/dreaming.md): what it reads, flags, which models it will use, containment
 - [Setup](docs/setup.md): the CLI, updating, remote servers, upgrading from older installs
 - [Development](docs/development.md): running from a checkout, releasing, design notes
 

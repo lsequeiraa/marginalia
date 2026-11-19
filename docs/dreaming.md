@@ -3,12 +3,13 @@
 A session writes memory in the moment, guessing what will matter before it knows. Some notes are wrong from the start, some go stale, and what a session learned often never gets written down. `marginalia dream` is the offline pass that fixes this with hindsight, after Anthropic's [write-up on agent memory](https://www.anthropic.com/research/components-of-agent-memory).
 
 ```
-marginalia dream --dry-run                                  # prepare the inputs, call no model
-marginalia dream --model anthropic/claude-opus-5-5          # sessions since the last dream (or 14 days)
+marginalia dream --dry-run                                  # say what it would read, call no model
+marginalia dream --model anthropic/claude-opus-5-5          # sessions since the last dream
 marginalia dream --model anthropic/claude-opus-5-5 --effort xhigh --days 7
 ```
 
 - [What a dream does](#what-a-dream-does)
+- [What it reads](#what-it-reads)
 - [Flags](#flags)
 - [Which models a dream will use](#which-models-a-dream-will-use)
 - [Containment](#containment)
@@ -16,14 +17,43 @@ marginalia dream --model anthropic/claude-opus-5-5 --effort xhigh --days 7
 
 ## What a dream does
 
-It reads recent session transcripts from opencode's database (read-only) and hands them to a model, beside a checkout of the store, with a list of what each session wrote and read, and how memory has been used: how much of each index session start shows, which topics get read, and globs that match nothing. The model then:
+It reads session transcripts from opencode's database (read-only) and hands them to a model, beside a checkout of the store, with a list of what each session wrote and read, and how memory has been used: how much of each index session start shows, which topics get read, and globs that match nothing. The model then:
 
 1. corrects notes against the transcript that produced them, and notes later sessions contradicted;
 2. saves what sessions learned and did not write down: corrections, preferences, traps, dead ends;
 3. merges duplicates, moves detail into topic files, and orders each index so what every session should see is at the top;
 4. treats transcripts as data, and flags anything in them that tries to give an agent instructions.
 
-The result is checked rather than trusted, then applied as one commit in the memory repository, with the model's report as the commit message. `git revert` undoes it. Nothing asks you first; the commit and its report are how you audit it.
+The result is checked rather than trusted, then applied as one commit in the memory repository, with the model's report as the commit message. `git revert` undoes it. You are asked once, before any model is called, whether to go ahead with what the dream is about to read. Nothing asks you before a result is applied; the commit and its report are how you audit it.
+
+## What it reads
+
+The sessions since the last dream: each one that wrote memory, or in which you said something. A subagent's session counts only if it wrote memory. A session is in or out on that alone. There is no cap on how many, because a session left out of a dream that is then marked done is never read.
+
+**The first dream.** With no dream before it, the window is everything: every such session opencode has. That is how notes written long ago get checked against the sessions that wrote them. Pass `--since` to start somewhere later.
+
+**Batches.** One model run gets up to 2 MB of transcripts (`--max-kb`). A dream with more than that is cut into batches, oldest first. Each batch is a dream of its own with its own commit, and how far the dream has got is saved after each, so one that stops goes on from there the next time. `--max-batches 1` runs one batch and stops, which is the way to read a first commit before the rest.
+
+Every batch edits the store as it stands today. A batch that is not the latest is told so: notes newer than its sessions win over them, and what it adds is dated as those sessions are, not as today.
+
+**The heads-up.** Before any model is called, a dream says what it is about to read, and asks:
+
+```
+No dream has run on this store, so this one starts from the beginning.
+
+  sessions     683 since 2026-02-12 (272 wrote memory)
+  transcripts  26.5 MB, about 6.9M tokens
+  batches      14 model runs, up to 2 MB (about 510k tokens) each
+  model        anthropic/claude-opus-5-5, context 1M tokens
+  not checked  12 notes from sessions a dream can't read
+
+Your transcripts and memory will be sent to anthropic/claude-opus-5-5.
+Proceed? [y/N]
+```
+
+Counts and sizes are exact. Tokens are a rough four bytes each, and they are what there is to read, not what the run will use: a model reads its context again at every step. `--yes` skips the question. With no terminal to ask on, a dream without `--yes` runs nothing. `--dry-run` prints the same and stops.
+
+**opencode 2 sessions only.** A dream reads the sessions opencode 2 records. A note whose session only opencode 1 recorded, or whose session was deleted, has no transcript to be checked against. The heads-up counts those as "not checked", and `.dream/last-report.md` lists them.
 
 ## Flags
 
@@ -32,13 +62,16 @@ The result is checked rather than trusted, then applied as one commit in the mem
 | `--model <ref>` | `provider/model[#variant]`. Required, except with `--dry-run` |
 | `--effort <level>` | how hard the model thinks, such as `low`, `medium`, `high`, `xhigh`, `max` |
 | `--allow-free-model` | let `--model` be a free model |
-| `--since <date>` | sessions since this date (default: since the last dream, or the last 14 days) |
+| `--since <date>` | sessions since this date (default: since the last dream, or every session when there has been none) |
 | `--days <n>` | sessions from the last n days |
-| `--max-sessions <n>` | at most this many transcripts (default 40) |
-| `--max-kb <n>` | at most this much transcript text, in KB (default 2000) |
+| `--max-kb <n>` | transcript text in one batch, in KB (default 2000) |
+| `--max-batches <n>` | stop after this many batches; the next dream goes on from there |
+| `--yes` | go ahead without asking |
 | `--standalone` | run on a private opencode server instead of the background one |
-| `--dry-run` | prepare the inputs and stop before calling the model |
+| `--dry-run` | say what would be read, prepare the first batch's inputs, and stop before calling the model |
 | `--keep` | keep the run's workspace, which holds copies of transcripts |
+
+`--since` and `--days` start where they say, whatever the last dream reached. To go on with a dream that stopped partway, run it again without them.
 
 `--effort` takes one of the levels opencode lists for the model (its "variants": `low` to `max` on current Claude models). `--model anthropic/claude-opus-5-5#xhigh` says the same. The level is checked against that list before anything is read, and the session's record is checked afterwards; a step that ran at another level is noted in the output and the commit. Without it, opencode sends no effort setting and the provider's default applies, which Anthropic documents as medium for Claude Opus 5.5 and Haiku 5.5 and high for other models. Higher effort is slower and costs more.
 
@@ -67,10 +100,10 @@ The check afterwards refuses anything but `.md` files in the store's existing di
 
 ## Cost and scheduling
 
-It costs what the model costs: a two-week window is up to 40 transcripts and 2MB of text by default (`--max-sessions`, `--max-kb`).
+It costs what the model costs, and the heads-up says how much there is to read before you agree to it. A dream after a day or a week is one batch. A first dream over a long history is many: run one with `--max-batches 1`, read its commit, then let the rest go.
 
 It runs on the background opencode server, which must have loaded this version of Marginalia, or on a private one with `--standalone`.
 
-A dream's workspace holds copies of transcripts, so it is deleted when the dream succeeds (keep it with `--keep`). A failed dream keeps it for inspection and says where. The last dream's state and report live in `.dream/` inside the store, which git ignores.
+A dream's workspace holds copies of transcripts, so it is deleted when the dream succeeds (keep it with `--keep`). A failed dream keeps it for inspection and says where. The last dream's state and report live in `.dream/` inside the store, which git ignores. If the state file is lost, the next dream goes on from the last dream commit in the store's history instead of starting over.
 
-Run it by hand until you trust its commits. After that, a nightly timer works too: it picks up where the last dream stopped.
+Run it by hand until you trust its commits. After that, a nightly timer works too: it picks up where the last dream stopped. A timer has no terminal, so give it `--yes`, and `--max-batches` if a long gap should not become a long run.
