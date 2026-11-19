@@ -104,7 +104,7 @@ The check afterwards refuses anything but `.md` files in the store's existing di
 
 It costs what the model costs, and the heads-up says how much there is to read before you agree to it. A dream after a day or a week is one batch. A first dream over a long history is many: run one with `--max-batches 1`, read its commit, then let the rest go.
 
-It runs on the background opencode server, which must have loaded this version of Marginalia, or on a private one with `--standalone`. A server keeps the plugin it started with, so restart it after an update (`opencode service restart`); a dream refuses a server that is running another version.
+It runs on the background opencode server, which must have loaded this version of Marginalia, or on a private one with `--standalone`. If the server has loaded another version of the plugin than the command, after an update say, the dream refuses to start and says so; restarting opencode (`opencode service restart`) loads the new one.
 
 A dream's workspace holds copies of transcripts, so it is deleted when the dream succeeds (keep it with `--keep`). A failed dream keeps it for inspection and says where. The last dream's state and report live in `.dream/` inside the store, which git ignores. If the state file is lost, the next dream goes on from the last dream commit in the store's history instead of starting over.
 

@@ -604,9 +604,9 @@ async function modelCatalog(input) {
   return Array.isArray(body) ? { catalog: body, why: null } : { catalog: null, why: "the model catalog was not a list" }
 }
 
-// Whether the server has the dream agent, as this version registers it. A
-// server that started before an update still runs the plugin it loaded then,
-// and what contains a dream is in the plugin.
+// Whether the server has the dream agent, as this version registers it. The
+// server can have loaded another version of the plugin than this command, after
+// an update say, and what contains a dream is in the plugin.
 /** @returns {{ ok: boolean, other?: boolean, why: string | null }} */
 function agentAvailable({ opencode, cwd, standalone, allowFree }) {
   const r = sh(opencode, ["debug", "agents", ...(standalone ? ["--standalone"] : [])], { cwd, env: opencodeEnv(cwd, allowFree) })
