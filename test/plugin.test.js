@@ -100,6 +100,8 @@ function harness() {
     // Direct access, for the cases the v1-shaped adapter below cannot express:
     // a non-"completed" status, or content that is not a string.
     toolAfter: (event) => run(toolHooks["execute.after"], event),
+    toolBefore: (event) => run(toolHooks["execute.before"], event),
+    context: (event) => run(session.context, event),
 
     // v1 pushed bare strings onto output.system; v2 pushes SystemPart objects.
     "experimental.chat.system.transform": (input, output) =>
@@ -753,6 +755,35 @@ describe("the dream agent", () => {
     expect(decide("webfetch", "*")).toBe("deny")
   })
 
+  // opencode appends config's rules to every agent after the agent's own, so an
+  // allow in someone's config outranks the dream's deny. The hooks are what holds.
+  test("is given only its own tools, whatever rules reached it", async () => {
+    hooks.agents.get(core.DREAM_AGENT).permissions.push({ action: "*", resource: "*", effect: "allow" })
+    const tool = { description: "", input: {} }
+    const names = ["read", "glob", "grep", "todowrite", "edit", "write", "patch", "shell", "subagent", "webfetch", "execute", "skill", "memory_append"]
+    const event = { sessionID: "ses_dream", agent: core.DREAM_AGENT, system: [], tools: Object.fromEntries(names.map((n) => [n, tool])) }
+    await hooks.context(event)
+    expect(Object.keys(event.tools)).toEqual(["read", "glob", "grep", "todowrite", "edit", "write"])
+    expect(event.system).toEqual([])
+
+    const other = { sessionID: "ses_test01", agent: "build", system: [], tools: Object.fromEntries(names.map((n) => [n, tool])) }
+    await hooks.context(other)
+    expect(Object.keys(other.tools)).toEqual(names)
+  })
+
+  test("is refused a call outside its directory before it runs, and no other agent is", async () => {
+    const before = (tool, input, agent = core.DREAM_AGENT) => hooks.toolBefore({ tool, input, agent, sessionID: "ses_dream" })
+    await before("read", { path: "sessions/ses_1.txt" })
+    await before("edit", { path: "store/global/MEMORY.md" })
+    await before("write", { path: path.join(WORK, "report.md") })
+    await expect(before("edit", { path: "sessions.md" })).rejects.toThrow("may edit only store/ and report.md")
+    await expect(before("write", { path: path.join(MEM, "global", "MEMORY.md") })).rejects.toThrow("may edit only store/ and report.md")
+    await expect(before("read", { path: "/etc/hostname" })).rejects.toThrow("reads only the files in its own directory")
+    await expect(before("shell", { command: "id" })).rejects.toThrow("A dream has no shell tool")
+    await before("shell", { command: "id" }, "build")
+    await before("edit", { path: "/anywhere/else.md" }, "build")
+  })
+
   test("gets no memory block and no path-scoped topics", async () => {
     await call("memory_append", { scope: "project", entry: "A durable fact." })
     const out = { system: ["BASE"] }
@@ -779,6 +810,8 @@ describe("git backing", () => {
       "tool.transform",
       "agent.transform",
       "session.context",
+      "session.context",
+      "tool.execute.before",
       "tool.execute.after",
       "session.prompt",
     ])

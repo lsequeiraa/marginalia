@@ -192,6 +192,8 @@ export function formatUsage(u) {
   out.push(
     "Each index is shown from the top until its share of the block runs out, so",
     "the entries past the cut are seen only by a session that searches for them.",
+    "The user and global lines are for a session outside any repository. Inside",
+    "one, its own index and topics take room from those two, as its line says.",
     "",
   )
   out.push(`## Topic files (${u.sessionsReading} sessions read memory in this window)`, "")
@@ -602,12 +604,16 @@ async function modelCatalog(input) {
   return Array.isArray(body) ? { catalog: body, why: null } : { catalog: null, why: "the model catalog was not a list" }
 }
 
+// Whether the server has the dream agent, as this version registers it. A
+// server that started before an update still runs the plugin it loaded then,
+// and what contains a dream is in the plugin.
+/** @returns {{ ok: boolean, other?: boolean, why: string | null }} */
 function agentAvailable({ opencode, cwd, standalone, allowFree }) {
   const r = sh(opencode, ["debug", "agents", ...(standalone ? ["--standalone"] : [])], { cwd, env: opencodeEnv(cwd, allowFree) })
   if (!r.ok) return { ok: false, why: r.err || "opencode debug agents failed" }
   try {
-    const list = JSON.parse(r.out.slice(r.out.indexOf("[")))
-    return { ok: list.some((a) => a.id === core.DREAM_AGENT), why: null }
+    const agent = JSON.parse(r.out.slice(r.out.indexOf("["))).find((a) => a.id === core.DREAM_AGENT)
+    return { ok: agent?.description === core.DREAM_DESCRIPTION, other: Boolean(agent), why: null }
   } catch {
     return { ok: false, why: "could not read the agent list" }
   }
@@ -974,71 +980,79 @@ export async function dream(options = {}) {
       const skipped = passed.filter((s) => s.updated >= (i ? batch.sessions[0].updated : sinceMs) && (!next || s.updated < marker)).length
       await fs.writeFile(path.join(runDir, "sessions.md"), formatSessions(included, inWindow, { since: sinceDay, until, skipped }))
 
-      // Usage, for the store as this batch finds it.
-      const shared = []
-      const entries = {}
-      for (const scope of ["user", "global"]) {
-        const loadedScope = await store.loadScope({ user: path.join(storeDir, "user"), global: path.join(storeDir, "global") }, scope)
-        shared.push(...loadedScope.topics)
-        entries[scope] = loadedScope.entries
-      }
-      const projectDirs = await fs.readdir(path.join(storeDir, "projects")).catch(() => [])
-      const projects = []
-      for (const key of projectDirs.sort()) {
-        const loadedScope = await store.loadScope({ project: path.join(storeDir, "projects", key) }, "project")
-        projects.push({ key, ...loadedScope })
-      }
-      // Project topics are named by their directory here, as the dream sees them.
-      const changedOn = lastChanged(storeDir)
-      const topics = [...shared, ...projects.flatMap((p) => p.topics.map((t) => ({ ...t, scope: `projects/${p.key}` })))].map((t) => ({
-        ...t,
-        changed: changedOn.get(`${t.scope}/${t.file}`) ?? "",
-      }))
-      const sections = []
-      // As a session in that repository would see the block.
-      const shown = (projectEntries, projectTopics, projectName, relevant) =>
-        core.renderBlock({
-          userEntries: entries.user,
-          globalEntries: entries.global,
-          projectEntries,
-          projectName,
-          topics: [...shared, ...projectTopics],
-          relevant,
-          now,
-        }).sections
-      const base0 = shown([], [], "project", new Set())
-      const line = (file, s) => `${file}: ${s.total} ${s.total === 1 ? "entry" : "entries"}, ${s.shown >= s.total ? "all shown" : `the first ${s.shown} shown`}`
-      sections.push(line("user/MEMORY.md", base0.user), line("global/MEMORY.md", base0.global))
-      for (const p of projects) {
-        if (!p.entries.length) continue
-        const repo = repos.find((s) => core.projectKey(s.repoRoot) === p.key)
-        const relevant = repo ? core.relevantTopics(shared, filesOf.get(repo.toplevel), { root: repo.toplevel, home: os.homedir() }) : new Set()
-        const s = shown(p.entries, p.topics, path.basename(repo?.repoRoot ?? p.key), relevant)
-        sections.push(`${line(`projects/${p.key}/MEMORY.md`, s.project)}${s.global.shown < base0.global.shown ? ` (and global drops to ${s.global.shown} there)` : ""}`)
-      }
-      const dead = []
-      if (repos.length)
-        for (const t of topics) {
-          if (!t.paths.length) continue
-          const globs = t.paths.filter((g) =>
-            repos.every((s) => core.deadGlobs([g], filesOf.get(s.toplevel), { root: s.toplevel, home: os.homedir() }).length),
-          )
-          if (globs.length) dead.push({ file: `${t.scope}/${t.file}`, globs })
+      // Usage, for the store as this batch finds it. Only the batch with the
+      // latest sessions organises the store, so only it is given this.
+      if (!until) {
+        const shared = []
+        const entries = {}
+        for (const scope of ["user", "global"]) {
+          const loadedScope = await store.loadScope({ user: path.join(storeDir, "user"), global: path.join(storeDir, "global") }, scope)
+          shared.push(...loadedScope.topics)
+          entries[scope] = loadedScope.entries
         }
-      await fs.writeFile(
-        path.join(runDir, "usage.md"),
-        formatUsage({
-          since: day(usageSince),
-          today: day(now.getTime()),
-          sections,
-          topics,
-          reads,
-          loaded,
-          dead,
-          repos: repos.map((s) => s.toplevel),
-          sessionsReading: sessionsReading.size,
-        }),
-      )
+        const projectDirs = await fs.readdir(path.join(storeDir, "projects")).catch(() => [])
+        const projects = []
+        for (const key of projectDirs.sort()) {
+          const loadedScope = await store.loadScope({ project: path.join(storeDir, "projects", key) }, "project")
+          projects.push({ key, ...loadedScope })
+        }
+        // Project topics are named by their directory here, as the dream sees them.
+        const changedOn = lastChanged(storeDir)
+        const topics = [...shared, ...projects.flatMap((p) => p.topics.map((t) => ({ ...t, scope: `projects/${p.key}` })))].map((t) => ({
+          ...t,
+          changed: changedOn.get(`${t.scope}/${t.file}`) ?? "",
+        }))
+        const sections = []
+        // As a session in that repository would see the block.
+        const shown = (projectEntries, projectTopics, projectName, relevant) =>
+          core.renderBlock({
+            userEntries: entries.user,
+            globalEntries: entries.global,
+            projectEntries,
+            projectName,
+            topics: [...shared, ...projectTopics],
+            relevant,
+            now,
+          }).sections
+        const base0 = shown([], [], "project", new Set())
+        const line = (file, s) => `${file}: ${s.total} ${s.total === 1 ? "entry" : "entries"}, ${s.shown >= s.total ? "all shown" : `the first ${s.shown} shown`}`
+        sections.push(line("user/MEMORY.md", base0.user), line("global/MEMORY.md", base0.global))
+        for (const p of projects) {
+          if (!p.entries.length) continue
+          const repo = repos.find((s) => core.projectKey(s.repoRoot) === p.key)
+          const relevant = repo ? core.relevantTopics(shared, filesOf.get(repo.toplevel), { root: repo.toplevel, home: os.homedir() }) : new Set()
+          const s = shown(p.entries, p.topics, path.basename(repo?.repoRoot ?? p.key), relevant)
+          // A project's own index and topics take room from the other two.
+          const drops = [
+            s.user.shown < base0.user.shown ? `user/MEMORY.md shows the first ${s.user.shown}` : "",
+            s.global.shown < base0.global.shown ? `global/MEMORY.md the first ${s.global.shown}` : "",
+          ].filter(Boolean)
+          sections.push(`${line(`projects/${p.key}/MEMORY.md`, s.project)}${drops.length ? ` (in this repository ${drops.join(", ")})` : ""}`)
+        }
+        const dead = []
+        if (repos.length)
+          for (const t of topics) {
+            if (!t.paths.length) continue
+            const globs = t.paths.filter((g) =>
+              repos.every((s) => core.deadGlobs([g], filesOf.get(s.toplevel), { root: s.toplevel, home: os.homedir() }).length),
+            )
+            if (globs.length) dead.push({ file: `${t.scope}/${t.file}`, globs })
+          }
+        await fs.writeFile(
+          path.join(runDir, "usage.md"),
+          formatUsage({
+            since: day(usageSince),
+            today: day(now.getTime()),
+            sections,
+            topics,
+            reads,
+            loaded,
+            dead,
+            repos: repos.map((s) => s.toplevel),
+            sessionsReading: sessionsReading.size,
+          }),
+        )
+      }
 
       const prompt = core.dreamPrompt({ sessions: included.length, transcriptKB: Math.round(used / 1024), since: sinceDay, until, today: day(now.getTime()) })
       await fs.writeFile(path.join(runDir, "prompt.md"), prompt)
@@ -1048,7 +1062,7 @@ export async function dream(options = {}) {
         mem("branch", "-D", branch)
         log(
           `Dry run: no model was called. ${many ? "The first batch's inputs" : "The inputs"} are in ${runDir} ` +
-            "(sessions.md, usage.md, prompt.md, sessions/); delete it when done.",
+            `(sessions.md, ${until ? "" : "usage.md, "}prompt.md, sessions/); delete it when done.`,
         )
         return 0
       }
@@ -1060,7 +1074,9 @@ export async function dream(options = {}) {
           log(
             available.why
               ? `Could not ask opencode for its agents: ${available.why}`
-              : `The opencode server has not loaded a Marginalia that can dream. Restart it, or pass --standalone.`,
+              : available.other
+                ? "The opencode server is running another version of Marginalia than this command, so the dream would not run as this version means it to. Restart it (opencode service restart), or pass --standalone."
+                : `The opencode server has not loaded a Marginalia that can dream. Restart it, or pass --standalone.`,
           )
           return 1
         }
@@ -1089,12 +1105,18 @@ export async function dream(options = {}) {
 
       // Check what it did, and give it the chance to fix what fails the check.
       // What it wrote from sessions that are not the latest is dated as they
-      // are, so a fact from months back does not pass for one checked today.
+      // are, so a fact from months back does not pass for one checked today,
+      // and goes to the end of its index, behind what is there.
       const stampAll = async () => {
         const after = await snapshot(storeDir)
         for (const [file, content] of after) {
           if (!file.endsWith("/MEMORY.md") || content === before.get(file)) continue
-          const stamped = core.stampEntries(content, before.get(file), { date: until || day(now.getTime()), session: sessionID, agent: core.DREAM_AGENT })
+          const stamped = core.stampEntries(content, before.get(file), {
+            date: until || day(now.getTime()),
+            session: sessionID,
+            agent: core.DREAM_AGENT,
+            atEnd: Boolean(until),
+          })
           const out = stamped.endsWith("\n") ? stamped : `${stamped}\n`
           if (out !== content) {
             await fs.writeFile(path.join(storeDir, file), out)
@@ -1107,7 +1129,7 @@ export async function dream(options = {}) {
       // could not reach its inputs changes nothing and writes none, and that
       // must not pass for a store that needed no changes.
       const check = async () => {
-        const verdict = core.checkDream(before, await stampAll())
+        const verdict = core.checkDream(before, await stampAll(), { indexLimits: !until })
         if (!((await store.read(path.join(runDir, "report.md"))) ?? "").trim())
           verdict.errors.push("report.md is missing. Write it even when nothing needed changing: without it this run does not count as done.")
         return verdict

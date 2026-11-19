@@ -34,7 +34,7 @@ The sessions since the last dream: each one that wrote memory, or in which you s
 
 **Batches.** One model run gets up to 2 MB of transcripts (`--max-kb`). A dream with more than that is cut into batches, oldest first. Each batch is a dream of its own with its own commit, and how far the dream has got is saved after each, so one that stops goes on from there the next time. `--max-batches 1` runs one batch and stops, which is the way to read a first commit before the rest.
 
-Every batch edits the store as it stands today. A batch that is not the latest is told so: notes newer than its sessions win over them, and what it adds is dated as those sessions are, not as today.
+Every batch edits the store as it stands today. A batch that is not the latest is told so: notes newer than its sessions win over them. It only checks the notes its sessions wrote and adds what they missed. What it adds goes to the end of each index, dated as those sessions are, not as today. Organising the store (merging, reordering, moving detail into topic files) happens once, in the batch with the latest sessions, which is also the only one given the usage figures.
 
 **The heads-up.** Before any model is called, a dream says what it is about to read, and asks:
 
@@ -94,7 +94,9 @@ Ollama can also list "cloud" models that it forwards to ollama.com. Those are sp
 
 ## Containment
 
-Containment matters too, because transcripts include whatever the agent read on the web. The dream runs as a hidden `marginalia-dream` agent that the server plugin registers. Every action is denied except reading files and editing its own checkout of the store, so it has no shell, network, subagents, MCP or memory tools.
+Containment matters too, because transcripts include whatever the agent read on the web. The dream runs as a hidden `marginalia-dream` agent that the server plugin registers. It is given six tools and no others: `read`, `glob`, `grep`, `todowrite`, `edit` and `write`. It reads only inside the run's directory, and edits only its checkout of the store and its report. So it has no shell, network, subagents, MCP or memory tools.
+
+This holds whatever your permission config says. opencode adds the rules in your config to every agent after the agent's own, and the last matching rule wins, so an `allow` there (for the shell, say) would otherwise reach the dream too. The plugin takes every other tool out of the dream's requests, and refuses a call outside the directory before it runs.
 
 The check afterwards refuses anything but `.md` files in the store's existing directories, lints every entry the model wrote, and refuses a result that removes more than half the store. It also wants the model's report, even when nothing changed: a run that leaves none did not do the work, so nothing is applied and its sessions are read again next time. Entries the model wrote record it as their author, with its session.
 
@@ -102,7 +104,7 @@ The check afterwards refuses anything but `.md` files in the store's existing di
 
 It costs what the model costs, and the heads-up says how much there is to read before you agree to it. A dream after a day or a week is one batch. A first dream over a long history is many: run one with `--max-batches 1`, read its commit, then let the rest go.
 
-It runs on the background opencode server, which must have loaded this version of Marginalia, or on a private one with `--standalone`.
+It runs on the background opencode server, which must have loaded this version of Marginalia, or on a private one with `--standalone`. A server keeps the plugin it started with, so restart it after an update (`opencode service restart`); a dream refuses a server that is running another version.
 
 A dream's workspace holds copies of transcripts, so it is deleted when the dream succeeds (keep it with `--keep`). A failed dream keeps it for inspection and says where. The last dream's state and report live in `.dream/` inside the store, which git ignores. If the state file is lost, the next dream goes on from the last dream commit in the store's history instead of starting over.
 

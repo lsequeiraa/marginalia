@@ -524,13 +524,14 @@ export const Marginalia = async (ctx) => {
   )
 
   // The agent `marginalia dream` runs as. Hidden: it is started by the CLI,
-  // never picked by hand. Its rules come after the defaults and after config,
-  // so they decide (see core.DREAM_PERMISSIONS).
+  // never picked by hand. Its rules deny everything it does not need, but rules
+  // from config are appended after them and can allow it again, so the two
+  // hooks below are what contains it (see core.DREAM_PERMISSIONS).
   await register(
     ctx.agent.transform((editor) => {
       editor.update(core.DREAM_AGENT, (agent) => {
         agent.name = /** @type {any} */ ("Marginalia dream")
-        agent.description = "Reviews memory against recent session transcripts. Started by `marginalia dream`."
+        agent.description = core.DREAM_DESCRIPTION
         agent.mode = "primary"
         agent.hidden = true
         agent.system = core.DREAM_SYSTEM
@@ -553,6 +554,27 @@ export const Marginalia = async (ctx) => {
         if (event.agent === core.DREAM_AGENT) return
         event.system.push({ type: "text", text: await block(event.sessionID) })
       } catch {}
+    }),
+  )
+
+  // A dream is given its own few tools and no others, whatever the rules that
+  // reached its agent allow. A tool taken out of the request here is not
+  // offered to the model and cannot be called. Not inside a try/catch like the
+  // other hooks: a dream that cannot be contained must fail, not go on.
+  await register(
+    ctx.session.hook("context", (event) => {
+      if (event.agent !== core.DREAM_AGENT) return
+      for (const name of Object.keys(event.tools ?? {})) if (!core.DREAM_TOOLS.includes(name)) delete event.tools[name]
+    }),
+  )
+
+  // And those tools reach only the dream's own directory. Throwing here refuses
+  // the one call, before it runs.
+  await register(
+    ctx.tool.hook("execute.before", async (event) => {
+      if (event.agent !== core.DREAM_AGENT) return
+      const refusal = core.dreamToolRefusal(event.tool, event.input, worktree)
+      if (refusal) throw new Error(refusal)
     }),
   )
 
