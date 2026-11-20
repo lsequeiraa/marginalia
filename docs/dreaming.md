@@ -32,18 +32,18 @@ The sessions since the last dream: each one that wrote memory, or in which you s
 
 **The first dream.** With no dream before it, the window is everything: every such session opencode has. That is how notes written long ago get checked against the sessions that wrote them. Pass `--since` to start somewhere later.
 
-**Batches.** One model run gets up to 2 MB of transcripts (`--max-kb`). A dream with more than that is cut into batches, oldest first. Each batch is a dream of its own with its own commit, and how far the dream has got is saved after each, so one that stops goes on from there the next time. `--max-batches 1` runs one batch and stops, which is the way to read a first commit before the rest.
+**Batches.** One model run gets as much transcript as takes about half the model's context window, which is close to 1 MB for a model that holds a million tokens. `--max-kb` sets it by hand. A dream with more than that is cut into batches, oldest first. Each batch is a dream of its own with its own commit, and how far the dream has got is saved after each, so one that stops goes on from there the next time. `--max-batches 1` runs one batch and stops, which is the way to read a first commit before the rest.
 
-Every batch edits the store as it stands today. A batch that is not the latest is told so: notes newer than its sessions win over them. It only checks the notes its sessions wrote and adds what they missed. What it adds goes to the end of each index, dated as those sessions are, not as today. Organising the store (merging, reordering, moving detail into topic files) happens once, in the batch with the latest sessions, which is also the only one given the usage figures.
+Every batch edits the store as it stands today. A batch that is not the latest is told so: notes newer than its sessions win over them. It only checks the notes its sessions wrote and adds what they missed, leaving out where things were on disk and other machine state, which it cannot check and which may be long gone. What it adds goes to the end of each index, dated as those sessions are, not as today. Organising the store (merging, reordering, moving detail into topic files) happens once, in the batch with the latest sessions, which is also the only one given the usage figures.
 
 **The heads-up.** Before any model is called, a dream says what it is about to read, and asks:
 
 ```
 No dream has run on this store, so this one starts from the beginning.
 
-  sessions     683 since 2026-02-12 (272 wrote memory)
-  transcripts  26.5 MB, about 6.9M tokens
-  batches      14 model runs, up to 2 MB (about 510k tokens) each
+  sessions     683 since 2026-02-12 (273 wrote memory)
+  transcripts  26.5 MB, about 14M tokens
+  batches      29 model runs, up to 977 KB (about 500k tokens) each
   model        anthropic/claude-opus-5-5, context 1M tokens
   not checked  12 notes from sessions a dream can't read
 
@@ -51,7 +51,7 @@ Your transcripts and memory will be sent to anthropic/claude-opus-5-5.
 Proceed? [y/N]
 ```
 
-Counts and sizes are exact. Tokens are a rough four bytes each, and they are what there is to read, not what the run will use: a model reads its context again at every step. `--yes` skips the question. With no terminal to ask on, a dream without `--yes` runs nothing. `--dry-run` prints the same and stops.
+Counts and sizes are exact. Tokens are rough: two bytes each, which is what transcripts came to when a real batch was measured. They are what there is to read, not what the run will use: a model reads its context again at every step. `--yes` skips the question. With no terminal to ask on, a dream without `--yes` runs nothing. `--dry-run` prints the same and stops.
 
 **opencode 2 sessions only.** A dream reads the sessions opencode 2 records. A note whose session only opencode 1 recorded, or whose session was deleted, has no transcript to be checked against. The heads-up counts those as "not checked", and `.dream/last-report.md` lists them.
 
@@ -64,7 +64,7 @@ Counts and sizes are exact. Tokens are a rough four bytes each, and they are wha
 | `--allow-free-model` | let `--model` be a free model |
 | `--since <date>` | sessions since this date (default: since the last dream, or every session when there has been none) |
 | `--days <n>` | sessions from the last n days |
-| `--max-kb <n>` | transcript text in one batch, in KB (default 2000) |
+| `--max-kb <n>` | transcript text in one batch, in KB (default: about half the model's context window; 1000 on a dry run, which looks no model up) |
 | `--max-batches <n>` | stop after this many batches; the next dream goes on from there |
 | `--yes` | go ahead without asking |
 | `--standalone` | run on a private opencode server instead of the background one |
@@ -102,7 +102,7 @@ The check afterwards refuses anything but `.md` files in the store's existing di
 
 ## Cost and scheduling
 
-It costs what the model costs, and the heads-up says how much there is to read before you agree to it. A dream after a day or a week is one batch. A first dream over a long history is many: run one with `--max-batches 1`, read its commit, then let the rest go.
+It costs what the model costs, and the heads-up says how much there is to read before you agree to it. A nightly dream is usually one batch. A first dream over a long history is many: run one with `--max-batches 1`, read its commit, then let the rest go.
 
 It runs on the background opencode server, which must have loaded this version of Marginalia, or on a private one with `--standalone`. If the server has loaded another version of the plugin than the command, after an update say, the dream refuses to start and says so; restarting opencode (`opencode service restart`) loads the new one.
 

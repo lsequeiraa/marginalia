@@ -175,7 +175,8 @@ on another model the result is not applied.
   --since <date>     sessions since this date (default: since the last dream,
                      or every session when there has been none)
   --days <n>         sessions from the last n days
-  --max-kb <n>       transcript text in one batch, in KB (default ${DEFAULTS.maxKB})
+  --max-kb <n>       transcript text in one batch, in KB (default: about half
+                     the model's context window; ${DEFAULTS.maxKB} on a dry run)
   --max-batches <n>  stop after this many batches; the next dream goes on
   --yes              go ahead without asking (needed where there is no terminal)
   --standalone       run on a private opencode server instead of the background one

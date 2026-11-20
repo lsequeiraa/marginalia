@@ -42,14 +42,40 @@ import {
 } from "./transcripts.js"
 
 const DAY = 86_400_000
-export const DEFAULTS = { usageDays: 30, maxKB: 2000, transcriptKB: 60, fixRounds: 2 }
+// maxKB is the size of a batch when the model's context window is not known,
+// as on a dry run, which looks no model up. It is what batchBytes gives a
+// model that holds a million tokens.
+export const DEFAULTS = { usageDays: 30, maxKB: 1000, transcriptKB: 60, fixRounds: 2 }
+
+// How much of a model's context window a transcript takes, and how much of the
+// window a batch is given. Measured on a real batch (62 sessions, Claude Opus
+// 5.5): 1.5 MB of transcripts opened with the read tool, which numbers every
+// line, came to about 800k tokens, so two bytes to a token. Prose alone runs
+// nearer four, which is what core.estimateTokens assumes for the memory block.
+// That batch was 2 MB and its session ended at 83% of a 1M-token window;
+// opencode keeps 15% of the window in reserve (read in its source at 2.3.0, not
+// seen to trigger), and a session past that is compacted, which would leave the
+// model a summary in place of the transcripts it is checking notes against.
+// So a batch takes about half the window. The rest is for the store, what the
+// model reads twice, and its own notes and reply.
+const BYTES_PER_TOKEN = 2
+const WINDOW_SHARE = 0.5
+// Past this share of the window a batch leaves too little room to work on it.
+const WINDOW_FULL = 0.8
+
+// The transcript text one batch may hold, in bytes: what --max-kb says, or
+// else what suits the model's context window (in tokens).
+/** @param {{ maxKB?: number, context?: number }} [options] */
+export function batchBytes({ maxKB, context } = {}) {
+  if (maxKB) return maxKB * 1024
+  return context ? Math.floor(context * WINDOW_SHARE * BYTES_PER_TOKEN) : DEFAULTS.maxKB * 1024
+}
 
 const kb = (n) => (n >= 1024 ? `${(n / 1024).toFixed(1)}KB` : `${n}B`)
 const size = (n) => (n >= 1 << 20 ? `${Number((n / (1 << 20)).toFixed(1))} MB` : `${Math.max(1, Math.round(n / 1024))} KB`)
 const count = (n) => (n >= 1e6 ? `${Number((n / 1e6).toFixed(1))}M` : n >= 1e3 ? `${Math.round(n / 1e3)}k` : String(Math.round(n)))
-// Rough on purpose, and said to be: four bytes to a token, as core.estimateTokens
-// has it, to two figures.
-const tokens = (bytes) => `about ${count(Number((bytes / 4).toPrecision(2)))} tokens`
+// Rough on purpose, and said to be: to two figures.
+const tokens = (bytes) => `about ${count(Number((bytes / BYTES_PER_TOKEN).toPrecision(2)))} tokens`
 const day = (ms) => new Date(ms).toISOString().slice(0, 10)
 const quote = (s, n = 160) => {
   const t = String(s ?? "").replace(/\s+/g, " ").trim()
@@ -121,11 +147,11 @@ export function formatHeadsUp(h) {
   row("batches", h.batches === 1 ? "1 model run" : `${h.batches} model runs, up to ${size(h.maxBytes)} (${tokens(h.maxBytes)}) each${stops}`)
   if (h.model) row("model", `${h.model}${h.context ? `, context ${count(h.context)} tokens` : ""}`)
   if (h.unreadable) row("not checked", `${h.unreadable} ${h.unreadable === 1 ? "note" : "notes"} from sessions a dream can't read`)
-  if (h.context && h.largest / 4 > h.context)
+  if (h.context && h.largest / BYTES_PER_TOKEN > h.context * WINDOW_FULL)
     out.push(
       "",
-      `The largest batch is ${tokens(h.largest)} and this model holds ${count(h.context)} at a time, so it cannot have a whole`,
-      "batch in front of it at once. --max-kb makes batches smaller.",
+      `The largest batch is ${tokens(h.largest)}, and this model holds ${count(h.context)} at a time: that leaves it little or`,
+      "no room to work on a whole batch. --max-kb makes batches smaller.",
     )
   if (h.model) out.push("", `Your transcripts and memory will be sent to ${h.model}.`)
   return out.join("\n")
@@ -813,7 +839,7 @@ export async function dream(options = {}) {
     // Each transcript is rendered here for its size, which the batches are cut
     // by, and again when its batch runs: kept, they would be the whole history
     // in memory.
-    const maxBytes = (options.maxKB ?? DEFAULTS.maxKB) * 1024
+    const maxBytes = batchBytes({ maxKB: options.maxKB, context })
     const transcriptBytes = Math.min(DEFAULTS.transcriptKB * 1024, maxBytes)
     const sized = []
     for (const s of chosen) {

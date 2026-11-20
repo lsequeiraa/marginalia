@@ -707,7 +707,9 @@ The store is as it stands today, so it already holds what those later sessions
 wrote. An entry dated after ${until} is newer than anything in these transcripts:
 never correct or remove it on their strength. These transcripts may show a state
 of things that has since changed, the user's preferences included, so add from
-them only what the rest of the store does not contradict.`
+them only what the rest of the store does not contradict. Do not add where
+something was on a disk, what was installed, or any other state of a machine or
+a checkout as it was then: nothing here can check it, and it may be long gone.`
     : ""
   const correct = `1. Correct. Check each note these sessions wrote or edited (sessions.md lists
    them) against the transcript that produced it; the transcript is the ground
@@ -791,6 +793,9 @@ RULES
   "currently", "for now" or "today", no credentials.
 - Only .md files under store/user, store/global and the existing
   store/projects/* directories. Do not create project directories.
+- A repository may have moved or been renamed since a session ran, so the
+  project directory sessions.md names for it may not exist while another is
+  plainly the same project. Then that one is where its facts go.
 - Do not rewrite for style. A correct note in the right place stays as it is;
   a small correct diff beats a large one. If nothing needs changing, change
   nothing.

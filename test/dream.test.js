@@ -10,6 +10,7 @@ import path from "node:path"
 import * as core from "../src/core.js"
 import {
   addressScope,
+  batchBytes,
   commitTitle,
   formatHeadsUp,
   formatSessions,
@@ -198,14 +199,28 @@ describe("unreadableNotes", () => {
   })
 })
 
+describe("batchBytes", () => {
+  test("sizes a batch to about half the model's context window, at two bytes to a token", () => {
+    expect(batchBytes({ context: 1_000_000 })).toBe(1_000_000)
+    expect(batchBytes({ context: 200_000 })).toBe(200_000)
+  })
+  test("takes --max-kb over the model's window", () => {
+    expect(batchBytes({ maxKB: 300, context: 1_000_000 })).toBe(300 * 1024)
+  })
+  test("falls back to a fixed size when the window is not known, as on a dry run", () => {
+    expect(batchBytes({})).toBe(1000 * 1024)
+    expect(batchBytes({ context: 0 })).toBe(1000 * 1024)
+  })
+})
+
 describe("formatHeadsUp", () => {
-  const h = { since: "2026-02-12", sessions: 683, writers: 272, bytes: 27_700_000, batches: 14, largest: 2_040_000, maxBytes: 2_048_000 }
+  const h = { since: "2026-02-12", sessions: 683, writers: 272, bytes: 27_700_000, batches: 28, largest: 999_000, maxBytes: 1_000_000 }
   test("says how much a first dream will read: sessions, size, rough tokens, model runs", () => {
     const out = formatHeadsUp({ ...h, first: true, model: "anthropic/claude-opus-5-5#xhigh", context: 1_000_000, unreadable: 12 })
     expect(out).toStartWith("No dream has run on this store, so this one starts from the beginning.\n\n")
     expect(out).toContain("  sessions     683 since 2026-02-12 (272 wrote memory)\n")
-    expect(out).toContain("  transcripts  26.4 MB, about 6.9M tokens\n")
-    expect(out).toContain("  batches      14 model runs, up to 2 MB (about 510k tokens) each\n")
+    expect(out).toContain("  transcripts  26.4 MB, about 14M tokens\n")
+    expect(out).toContain("  batches      28 model runs, up to 977 KB (about 500k tokens) each\n")
     expect(out).toContain("  model        anthropic/claude-opus-5-5#xhigh, context 1M tokens\n")
     expect(out).toContain("  not checked  12 notes from sessions a dream can't read\n")
     expect(out).toEndWith("\n\nYour transcripts and memory will be sent to anthropic/claude-opus-5-5#xhigh.")
@@ -214,14 +229,18 @@ describe("formatHeadsUp", () => {
   test("leaves out what does not apply to a dream that fits one run and calls no model", () => {
     const out = formatHeadsUp({ ...h, sessions: 8, writers: 6, bytes: 400_000, batches: 1, largest: 400_000 })
     expect(out).toBe(
-      ["  sessions     8 since 2026-02-12 (6 wrote memory)", "  transcripts  391 KB, about 100k tokens", "  batches      1 model run"].join("\n"),
+      ["  sessions     8 since 2026-02-12 (6 wrote memory)", "  transcripts  391 KB, about 200k tokens", "  batches      1 model run"].join("\n"),
     )
   })
-  test("says when the run stops short of the last batch, and when a batch is more than the model holds", () => {
+  test("says when the run stops short of the last batch, and when a batch leaves the model no room", () => {
+    // A batch someone sized by hand, for a model that holds less than it.
     const out = formatHeadsUp({ ...h, maxBatches: 1, model: "ollama/small", context: 200_000 })
     expect(out).toContain("each; this run stops after 1\n")
-    expect(out).toContain("The largest batch is about 510k tokens and this model holds 200k at a time")
+    expect(out).toContain("The largest batch is about 500k tokens, and this model holds 200k at a time")
     expect(out).toContain("--max-kb makes batches smaller.")
+    // Not for a window the batch takes four fifths of or less.
+    expect(formatHeadsUp({ ...h, model: "x/y", context: 625_000 })).not.toContain("largest batch")
+    expect(formatHeadsUp({ ...h, model: "x/y", context: 620_000 })).toContain("largest batch")
   })
 })
 
@@ -312,6 +331,13 @@ describe("dreamPrompt", () => {
     expect(prompt).toContain("4. Use the read counts")
     expect(prompt).toContain("Read sessions.md and usage.md first")
     expect(prompt).toContain(`its comment names ${core.DREAM_AGENT} and a date long past`)
+  })
+  test("has such a batch leave out the state of a machine as it was then", () => {
+    expect(batch).toContain("Do not add where\nsomething was on a disk, what was installed")
+    expect(prompt).not.toContain("on a disk")
+  })
+  test("says a repository may have moved, and to use the project directory that is plainly its own", () => {
+    for (const p of [prompt, batch]) expect(p).toContain("A repository may have moved or been renamed since a session ran")
   })
   test("says it works alone, and wants a report whatever happened", () => {
     for (const p of [prompt, batch]) {
@@ -715,7 +741,7 @@ import { Database } from "bun:sqlite"
 import fs from "node:fs"
 const [a, , c] = process.argv.slice(2)
 const say = (v) => console.log(JSON.stringify(v))
-if (a === "api" && c === "/api/model") say(${JSON.stringify([{ ...CATALOG[0], limit: { context: 1_000_000 } }])})
+if (a === "api" && c === "/api/model") say([{ ...${JSON.stringify(CATALOG[0])}, limit: { context: Number(process.env.FAKE_CONTEXT ?? 1000000) } }])
 else if (a === "api") say([])
 else if (a === "debug") say([{ id: "${core.DREAM_AGENT}", description: process.env.FAKE_OLD_SERVER ? "Reviews memory." : ${JSON.stringify(core.DREAM_DESCRIPTION)} }])
 else if (a === "run") {
@@ -880,6 +906,19 @@ else if (a === "run") {
     // Each put its line first. Only the last, with the latest sessions, kept that place.
     const order = t.index().split("\n").filter((l) => l.startsWith("- ")).map((l) => /pass (\d+)/.exec(l)?.[1] ?? "pnpm")
     expect(order).toEqual([String(runs.length), "pnpm", ...runs.slice(1).map((_, i) => String(i + 1))])
+  }, 120_000)
+
+  test("cuts batches to suit the model's context window when --max-kb is not given", () => {
+    // 600 tokens of window is a 600-byte batch, which holds one of these transcripts.
+    const t = setup({ env: { FAKE_CONTEXT: "600" } })
+    const r = t.run(...MODEL, "--yes")
+    expect(r.out).toContain("  batches      5 model runs, up to 1 KB (about 300 tokens) each")
+    expect(r.out).toContain("context 600 tokens")
+    expect(r.out).not.toContain("largest batch")
+    expect(r.code).toBe(0)
+    expect(t.runs().map((x) => x.sessions)).toEqual([["ses_1"], ["ses_2"], ["ses_3"], ["ses_4"], ["ses_5"]])
+    // A dry run looks no model up, so it plans with the fixed size: one batch here.
+    expect(setup({ env: { FAKE_CONTEXT: "600" } }).run("--dry-run").out).toContain("  batches      1 model run")
   }, 120_000)
 
   test("refuses a server that is running another version of the plugin", () => {
