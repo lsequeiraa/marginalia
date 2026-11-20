@@ -108,7 +108,7 @@ marginalia dream --dry-run                           # say what it would read, c
 marginalia dream --model anthropic/claude-opus-5-5   # sessions since the last dream
 ```
 
-The first dream reads your whole history, in batches, so old notes get checked too. Every dream says how much it is about to read and asks before it calls a model. Each result lands as one commit in the memory repo, so `git revert` undoes it. A dream sends your transcripts to the model you name, never to a default, and refuses free hosted tiers unless you opt in. [Dreaming](docs/dreaming.md) covers what it reads, the flags, the model rules and how the run is contained.
+The first dream reads your whole history in batches, so old notes get checked too. Batches only record what they find; memory changes once, at the end, when every batch's findings can be weighed together. Every dream says how much it is about to read and asks before it calls a model. The result lands as one commit in the memory repo, so `git revert` undoes it. A dream sends your transcripts to the model you name, never to a default, and refuses free hosted tiers unless you opt in. [Dreaming](docs/dreaming.md) covers what it reads, the flags, the model rules and how the run is contained.
 
 ## Where it lives
 

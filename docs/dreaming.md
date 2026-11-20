@@ -26,15 +26,32 @@ It reads session transcripts from opencode's database (read-only) and hands them
 
 The result is checked rather than trusted, then applied as one commit in the memory repository, with the model's report as the commit message. `git revert` undoes it. You are asked once, before any model is called, whether to go ahead with what the dream is about to read. Nothing asks you before a result is applied; the commit and its report are how you audit it.
 
+A dream that fits one model run does all of that in the one run. A longer one, like the first dream over a long history, reads in batches and changes memory only at the end, as [below](#what-it-reads).
+
 ## What it reads
 
 The sessions since the last dream: each one that wrote memory, or in which you said something. A subagent's session counts only if it wrote memory. A session is in or out on that alone. There is no cap on how many, because a session left out of a dream that is then marked done is never read.
 
 **The first dream.** With no dream before it, the window is everything: every such session opencode has. That is how notes written long ago get checked against the sessions that wrote them. Pass `--since` to start somewhere later.
 
-**Batches.** One model run gets as much transcript as takes about half the model's context window, which is close to 1 MB for a model that holds a million tokens. `--max-kb` sets it by hand. A dream with more than that is cut into batches, oldest first. Each batch is a dream of its own with its own commit, and how far the dream has got is saved after each, so one that stops goes on from there the next time. `--max-batches 1` runs one batch and stops, which is the way to read a first commit before the rest.
+**Batches.** One model run gets as much transcript as takes about half the model's context window, which is close to 1 MB for a model that holds a million tokens. `--max-kb` sets it by hand. A dream with more than that is cut into batches, oldest first. How far the dream has got is saved after each, so one that stops goes on from there the next time. `--max-batches 1` runs one batch and stops.
 
-Every batch edits the store as it stands today. A batch that is not the latest is told so: notes newer than its sessions win over them. It only checks the notes its sessions wrote and adds what they missed, leaving out where things were on disk and other machine state, which it cannot check and which may be long gone. What it adds goes to the end of each index, dated as those sessions are, not as today. Organising the store (merging, reordering, moving detail into topic files) happens once, in the batch with the latest sessions, which is also the only one given the usage figures.
+**Findings.** A batch does not change memory. It can read the store but not edit it, and writes what its sessions show to `.dream/findings.md`, beside the store and outside its git history. A finding is something to add or a note to correct, with its evidence: the session, its date, and what was said or done.
+
+```
+## F12 · add · user/MEMORY.md
+Prefers a root-cause fix over a symptom patch, refactors included.
+- 2026-02-20 ses_abc for: "curing the disease than simply fixing the symptoms"
+- 2026-09-03 ses_def against: asked for the quick patch, "just hotfix it"
+```
+
+Each batch gets the findings so far and adds to them: new ones, and lines under earlier ones where its sessions show the same thing again or the opposite. It may not change or remove a line that is there. It leaves out where things were on disk and other machine state, which nothing can check months later.
+
+**Applying.** Once the last batch is read, one more model run gets the findings and the store, without the transcripts, and edits the store as a single commit. It weighs each finding by how many sessions show it, how lately, and what speaks against it. A fact about the world, such as a trap or how a tool behaves, holds until something contradicts it. How you want agents to work changes over time, so a preference seen only in sessions long past, with nothing since, stays out. The report lists every finding that was left out and why, under "Not added": that is where to look for something you expected to be saved. Entries it adds are dated by their latest evidence, not as today.
+
+Why not edit as it goes: a batch of sessions from months back knows nothing of the sessions since. Applied on its own, it would write how you worked then into memory as how you work now.
+
+If applying fails its checks, the findings are kept and the next dream tries again. To throw away the findings of an unfinished dream and start over, delete `.dream/findings.md` and `.dream/state.json`.
 
 **The heads-up.** Before any model is called, a dream says what it is about to read, and asks:
 
@@ -44,6 +61,7 @@ No dream has run on this store, so this one starts from the beginning.
   sessions     683 since 2026-02-12 (273 wrote memory)
   transcripts  26.5 MB, about 14M tokens
   batches      29 model runs, up to 977 KB (about 500k tokens) each
+  findings     kept apart from memory until one more model run applies them
   model        anthropic/claude-opus-5-5, context 1M tokens
   not checked  12 notes from sessions a dream can't read
 
@@ -65,13 +83,13 @@ Counts and sizes are exact. Tokens are rough: two bytes each, which is what tran
 | `--since <date>` | sessions since this date (default: since the last dream, or every session when there has been none) |
 | `--days <n>` | sessions from the last n days |
 | `--max-kb <n>` | transcript text in one batch, in KB (default: about half the model's context window; 1000 on a dry run, which looks no model up) |
-| `--max-batches <n>` | stop after this many batches; the next dream goes on from there |
+| `--max-batches <n>` | stop after this many batches; the next dream goes on from there, and memory changes once the last is read |
 | `--yes` | go ahead without asking |
 | `--standalone` | run on a private opencode server instead of the background one |
 | `--dry-run` | say what would be read, prepare the first batch's inputs, and stop before calling the model |
 | `--keep` | keep the run's workspace, which holds copies of transcripts |
 
-`--since` and `--days` start where they say, whatever the last dream reached. To go on with a dream that stopped partway, run it again without them.
+`--since` and `--days` start where they say, whatever the last dream reached, and add to any findings already made. To go on with a dream that stopped partway, run it again without them.
 
 `--effort` takes one of the levels opencode lists for the model (its "variants": `low` to `max` on current Claude models). `--model anthropic/claude-opus-5-5#xhigh` says the same. The level is checked against that list before anything is read, and the session's record is checked afterwards; a step that ran at another level is noted in the output and the commit. Without it, opencode sends no effort setting and the provider's default applies, which Anthropic documents as medium for Claude Opus 5.5 and Haiku 5.5 and high for other models. Higher effort is slower and costs more.
 
@@ -94,18 +112,18 @@ Ollama can also list "cloud" models that it forwards to ollama.com. Those are sp
 
 ## Containment
 
-Containment matters too, because transcripts include whatever the agent read on the web. The dream runs as a hidden `marginalia-dream` agent that the server plugin registers. It is given six tools and no others: `read`, `glob`, `grep`, `todowrite`, `edit` and `write`. It reads only inside the run's directory, and edits only its checkout of the store and its report. So it has no shell, network, subagents, MCP or memory tools.
+Containment matters too, because transcripts include whatever the agent read on the web. The dream runs as a hidden `marginalia-dream` agent that the server plugin registers. It is given six tools and no others: `read`, `glob`, `grep`, `todowrite`, `edit` and `write`. It reads only inside the run's directory. It edits its report and its checkout of the store, or, in a batch that only records findings, its report and the findings and not the store. So it has no shell, network, subagents, MCP or memory tools.
 
 This holds whatever your permission config says. opencode adds the rules in your config to every agent after the agent's own, and the last matching rule wins, so an `allow` there (for the shell, say) would otherwise reach the dream too. The plugin takes every other tool out of the dream's requests, and refuses a call outside the directory before it runs.
 
-The check afterwards refuses anything but `.md` files in the store's existing directories, lints every entry the model wrote, and refuses a result that removes more than half the store. It also wants the model's report, even when nothing changed: a run that leaves none did not do the work, so nothing is applied and its sessions are read again next time. Entries the model wrote record it as their author, with its session.
+The check after a run that edited the store refuses anything but `.md` files in the store's existing directories, lints every entry the model wrote, and refuses a result that removes more than half the store. The check after a batch refuses findings that lost or changed a line, or that name a file the store cannot hold. Every run must also leave its report, even when nothing changed: one that leaves none did not do the work, so nothing of it is kept and its sessions are read again next time. Entries the model wrote record it as their author, with its session.
 
 ## Cost and scheduling
 
-It costs what the model costs, and the heads-up says how much there is to read before you agree to it. A nightly dream is usually one batch. A first dream over a long history is many: run one with `--max-batches 1`, read its commit, then let the rest go.
+It costs what the model costs, and the heads-up says how much there is to read before you agree to it. A nightly dream is usually one batch, read and applied in one run. A first dream over a long history is many batches and one run to apply them. `--max-batches` lets you spread the batches over days: run one, read what it added to `.dream/findings.md`, then let the rest go. Nothing changes in memory until the last batch is read.
 
 It runs on the background opencode server, which must have loaded this version of Marginalia, or on a private one with `--standalone`. If the server has loaded another version of the plugin than the command, after an update say, the dream refuses to start and says so; restarting opencode (`opencode service restart`) loads the new one.
 
-A dream's workspace holds copies of transcripts, so it is deleted when the dream succeeds (keep it with `--keep`). A failed dream keeps it for inspection and says where. The last dream's state and report live in `.dream/` inside the store, which git ignores. If the state file is lost, the next dream goes on from the last dream commit in the store's history instead of starting over.
+A dream's workspace holds copies of transcripts, so it is deleted when the dream succeeds (keep it with `--keep`). A failed dream keeps it for inspection and says where. The last dream's state, report and findings live in `.dream/` inside the store, which git ignores. If the state file is lost, the next dream goes on from the last dream commit in the store's history instead of starting over. If it is lost while findings are waiting, the dream stops and asks for `--since`, since nothing else says how far the batches read.
 
 Run it by hand until you trust its commits. After that, a nightly timer works too: it picks up where the last dream stopped. A timer has no terminal, so give it `--yes`, and `--max-batches` if a long gap should not become a long run.

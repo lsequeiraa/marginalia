@@ -748,6 +748,7 @@ describe("the dream agent", () => {
     expect(decide("read", "sessions/ses_1.txt")).toBe("allow")
     expect(decide("edit", "store/global/MEMORY.md")).toBe("allow")
     expect(decide("edit", "report.md")).toBe("allow")
+    expect(decide("edit", "findings.md")).toBe("allow")
     expect(decide("edit", "../../global/MEMORY.md")).toBe("deny")
     expect(decide("shell", "*")).toBe("deny")
     expect(decide("memory_append", "*")).toBe("deny")
@@ -782,6 +783,21 @@ describe("the dream agent", () => {
     await expect(before("shell", { command: "id" })).rejects.toThrow("A dream has no shell tool")
     await before("shell", { command: "id" }, "build")
     await before("edit", { path: "/anywhere/else.md" }, "build")
+  })
+
+  test("in a run the CLI marked as one that only records findings, is refused the store", async () => {
+    const before = (tool, input) => hooks.toolBefore({ tool, input, agent: core.DREAM_AGENT, sessionID: "ses_dream" })
+    await fs.writeFile(path.join(WORK, core.DREAM_MODE_FILE), "collect\n")
+    try {
+      await before("edit", { path: "findings.md" })
+      await before("write", { path: "report.md" })
+      await before("read", { path: "store/global/MEMORY.md" })
+      await expect(before("edit", { path: "store/global/MEMORY.md" })).rejects.toThrow("This pass may edit only findings.md and report.md")
+    } finally {
+      await fs.rm(path.join(WORK, core.DREAM_MODE_FILE))
+    }
+    await before("edit", { path: "store/global/MEMORY.md" })
+    await expect(before("edit", { path: "findings.md" })).rejects.toThrow("may edit only store/ and report.md")
   })
 
   test("gets no memory block and no path-scoped topics", async () => {

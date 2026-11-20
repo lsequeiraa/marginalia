@@ -151,10 +151,13 @@ applied as one commit in the memory repository; git revert undoes it.
 
 It reads the sessions since the last dream: each one that wrote memory, or in
 which you said something. The first dream on a store reads every such session
-there is. What is too much for one model run is cut into batches, oldest first,
-each a model run and a commit of its own; a dream that stops partway goes on
-from there the next time. Before any model is called it says how much it is
-about to read and asks whether to go ahead. It reads opencode 2 sessions only.
+there is. What is too much for one model run is cut into batches, oldest first.
+A batch does not change memory: it adds what its sessions show to a findings
+file beside the store, and once the last batch is read one more model run
+weighs all of the findings and applies them, as one commit. A dream that stops
+partway goes on from there the next time. Before any model is called it says
+how much it is about to read and asks whether to go ahead. It reads opencode 2
+sessions only.
 
 This sends your transcripts and memory to a model, through opencode, and costs
 what that model costs. The model is never a default: name it with --model. A
@@ -177,7 +180,8 @@ on another model the result is not applied.
   --days <n>         sessions from the last n days
   --max-kb <n>       transcript text in one batch, in KB (default: about half
                      the model's context window; ${DEFAULTS.maxKB} on a dry run)
-  --max-batches <n>  stop after this many batches; the next dream goes on
+  --max-batches <n>  stop after this many batches; the next dream goes on, and
+                     memory changes once the last batch is read
   --yes              go ahead without asking (needed where there is no terminal)
   --standalone       run on a private opencode server instead of the background one
   --dry-run          say what it would read, prepare the first batch's inputs,

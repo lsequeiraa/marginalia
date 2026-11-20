@@ -568,12 +568,14 @@ export const Marginalia = async (ctx) => {
     }),
   )
 
-  // And those tools reach only the dream's own directory. Throwing here refuses
-  // the one call, before it runs.
+  // And those tools reach only the dream's own directory, where the CLI has
+  // left word of what this run may edit. Throwing here refuses the one call,
+  // before it runs.
   await register(
     ctx.tool.hook("execute.before", async (event) => {
       if (event.agent !== core.DREAM_AGENT) return
-      const refusal = core.dreamToolRefusal(event.tool, event.input, worktree)
+      const mode = ((await read(path.join(worktree, core.DREAM_MODE_FILE))) ?? "").trim()
+      const refusal = core.dreamToolRefusal(event.tool, event.input, worktree, mode)
       if (refusal) throw new Error(refusal)
     }),
   )
