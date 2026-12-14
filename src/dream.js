@@ -13,12 +13,16 @@
 //
 // What fits one model run is read and the store edited in that run. What does
 // not is cut into batches, oldest first, and no batch edits the store: each
-// adds what its sessions show to a findings file kept beside the store, with
-// the evidence for or against what earlier batches found. How far the batches
-// got is saved after each, so no session is passed over and a dream that stops
-// goes on from there. Once the last batch is read, one more run, with all of
-// the findings in front of it, edits the store. So what sessions months back
-// showed is weighed against the sessions since before any of it is memory.
+// adds what its sessions show to the findings kept beside the store, one file
+// a finding, with the evidence for or against what earlier batches found. A
+// batch is given an index of every finding and reads in full the ones its
+// sessions bear on. How far the batches got is saved after each, so no session
+// is passed over and a dream that stops goes on from there. Once the last batch
+// is read, one more run, with every finding whole in front of it, edits the
+// store. So what sessions months back showed is weighed against the sessions
+// since before any of it is memory. A run that opencode compacted, because the
+// model's context filled up, counts for nothing; its batch is read again in
+// smaller ones.
 //
 // The model works on a copy: a git worktree of the memory repository on a
 // branch of its own, beside the transcripts, findings and usage figures this
@@ -37,6 +41,7 @@ import readline from "node:readline"
 import * as core from "./core.js"
 import * as store from "./store.js"
 import {
+  compacted,
   hasSessions,
   knownDirectories,
   memoryCalls,
@@ -45,6 +50,7 @@ import {
   readableSessions,
   recentSessions,
   renderTranscript,
+  toolCalls,
   topicInjections,
 } from "./transcripts.js"
 
@@ -196,12 +202,28 @@ function describeCall(c) {
   return `${c.name} ${JSON.stringify(i)}`
 }
 
+// The store files a session's memory calls named, as the store names them.
+// The user and global indexes are left out: nearly every session touches them,
+// and so many findings are about them that naming them would point at all.
+function touched(s, calls) {
+  const out = new Set()
+  for (const c of calls) {
+    if (c.name === "memory_search") continue
+    const file = c.name === "memory_append" ? "MEMORY.md" : (c.input?.file ?? "MEMORY.md")
+    const scope = c.input?.scope
+    const where = scope === "user" || scope === "global" ? `${scope}/${file}` : scope === "project" && s.projectKey ? `projects/${s.projectKey}/${file}` : null
+    if (where && where !== "user/MEMORY.md" && where !== "global/MEMORY.md") out.add(where)
+  }
+  return [...out].sort()
+}
+
 /**
  * @param {any[]} chosen sessions from selectSessions, with transcript sizes
  * @param {any[]} calls memoryCalls over the same window
- * @param {{ since?: string, until?: string, skipped?: number }} [options] `until` when later sessions are left to another batch
+ * @param {{ since?: string, until?: string, skipped?: number, about?: Map<string, number[]> }} [options]
+ *   `until` when later sessions are left to another batch; `about`, the findings so far about each store file
  */
-export function formatSessions(chosen, calls, { since = "", until = "", skipped = 0 } = {}) {
+export function formatSessions(chosen, calls, { since = "", until = "", skipped = 0, about = new Map() } = {}) {
   const bySession = new Map()
   for (const c of calls) (bySession.get(c.session) ?? bySession.set(c.session, []).get(c.session)).push(c)
   const out = [until ? `# Sessions from ${since} to ${until}` : `# Sessions since ${since}`, ""]
@@ -228,6 +250,8 @@ export function formatSessions(chosen, calls, { since = "", until = "", skipped 
       reads.set(key, (reads.get(key) ?? 0) + 1)
     }
     if (reads.size) out.push(`read: ${[...reads].map(([k, n]) => (n > 1 ? `${k} ×${n}` : k)).join(", ")}`)
+    const linked = touched(s, mine).filter((f) => about.get(f)?.length)
+    if (linked.length) out.push(`findings about files it read or wrote: ${linked.map((f) => `${f} ${about.get(f).map((n) => `F${n}`).join(", ")}`).join("; ")}`)
     out.push("")
   }
   return out.join("\n").trimEnd() + "\n"
@@ -550,6 +574,70 @@ async function snapshot(root) {
   return out
 }
 
+// The findings in a directory, as file name -> content, or null when there is
+// no such directory.
+/** @returns {Promise<Map<string, string> | null>} */
+async function readFindings(dir) {
+  let entries
+  try {
+    entries = await fs.readdir(dir, { withFileTypes: true })
+  } catch {
+    return null
+  }
+  const out = new Map()
+  for (const e of entries) if (e.isFile()) out.set(e.name, await fs.readFile(path.join(dir, e.name), "utf8"))
+  return out
+}
+
+/** @param {string} dir @param {Map<string, string>} files */
+async function writeFindings(dir, files) {
+  await fs.mkdir(dir, { recursive: true, mode: 0o700 })
+  for (const [name, text] of files) await fs.writeFile(path.join(dir, name), text, { mode: 0o600 })
+}
+
+// The findings, kept where the next batch or dream finds them: written beside
+// the old set, then swapped in, so a dream stopped halfway leaves one whole set.
+/** @param {string} dir @param {Map<string, string>} files */
+async function keepFindings(dir, files) {
+  const next = `${dir}.next`
+  const old = `${dir}.old`
+  await fs.rm(next, { recursive: true, force: true })
+  await writeFindings(next, files)
+  await fs.rm(old, { recursive: true, force: true })
+  await fs.rename(dir, old).catch(() => {})
+  await fs.rename(next, dir)
+  await fs.rm(old, { recursive: true, force: true })
+}
+
+// The findings a run read whole, from its read calls: every line each file had
+// when the run began, by the line numbers opencode's read tool puts on what it
+// shows ("12: text", as at 2.5.1). A file read in pieces counts once the pieces
+// cover it.
+/**
+ * @param {{ name: string, input: any, output: string, ok: boolean }[]} calls
+ * @param {string} runDir
+ * @param {Map<string, string>} before
+ */
+export function readWhole(calls, runDir, before) {
+  const seen = new Map()
+  const dir = path.join(runDir, core.FINDINGS_DIR)
+  for (const c of calls) {
+    if (c.name !== "read" || !c.ok || typeof c.input?.path !== "string") continue
+    const name = path.relative(dir, path.resolve(runDir, c.input.path))
+    if (!core.FINDING_FILE.test(name)) continue
+    const lines = seen.get(name) ?? new Set()
+    for (const m of c.output.matchAll(/^(\d+):/gm)) lines.add(Number(m[1]))
+    seen.set(name, lines)
+  }
+  const out = new Set()
+  for (const [name, text] of before) {
+    const lines = seen.get(name)
+    const count = text.trimEnd().split("\n").length
+    if (lines && Array.from({ length: count }, (_, i) => i + 1).every((i) => lines.has(i))) out.add(name)
+  }
+  return out
+}
+
 // ------------------------------------------------------------------- opencode
 
 // Runs one turn of the dream agent and reports what it did as it goes. Resolves
@@ -834,11 +922,11 @@ export async function dream(options = {}) {
     // What the batches of a dream that has not finished found so far. How far
     // they read is in the state file alone, so without it there is no telling
     // which sessions the findings already cover.
-    const findingsPath = path.join(DREAM_DIR, "findings.md")
-    const pending = await store.read(findingsPath)
+    const findingsDir = path.join(DREAM_DIR, core.FINDINGS_DIR)
+    const pending = await readFindings(findingsDir)
     const saved = Date.parse(state.lastRun ?? "")
     if (pending !== null && asked === null && !Number.isFinite(saved)) {
-      log(`${findingsPath} holds the findings of a dream that did not finish, but the state file that says how far it read is gone.`)
+      log(`${findingsDir} holds the findings of a dream that did not finish, but the state file that says how far it read is gone.`)
       log("Pass --since to go on from a date, or delete the findings to start over.")
       return 1
     }
@@ -881,8 +969,13 @@ export async function dream(options = {}) {
       const t = renderTranscript(db, s.id, { maxBytes: transcriptBytes })
       if (t) sized.push({ ...s, bytes: t.bytes })
     }
-    const batches = planBatches(sized, maxBytes)
-    if (!batches.length) {
+    // The index of the findings so far goes into every batch's prompt, so it
+    // takes its room from the transcripts: as the findings grow, a batch holds
+    // fewer sessions. Never none: planBatches gives a session that does not fit
+    // a batch of its own.
+    const room = (files) => Math.max(0, maxBytes - Buffer.byteLength(core.findingsIndex(files ?? new Map()), "utf8"))
+    const plan = planBatches(sized, room(pending))
+    if (!plan.length) {
       log(`No sessions since ${day(sinceMs)} wrote memory or had anything from the user.${pending === null ? " Nothing to do." : ""}`)
       if (pending === null) {
         // A dry run changes nothing, and where the next dream starts is something.
@@ -890,12 +983,11 @@ export async function dream(options = {}) {
         return 0
       }
     }
-    const todo = batches.slice(0, options.maxBatches ?? batches.length)
     // A dream of one batch reads its sessions and edits the store in one run.
     // A longer one, or one going on from findings already made, keeps what each
     // batch finds apart from the store, and applies it all in a run of its own
     // once the last batch is read.
-    const collecting = batches.length > 1 || pending !== null
+    let collecting = plan.length > 1 || pending !== null
 
     // Notes this dream would have checked, had their sessions been readable. A
     // first dream answers for every note there is.
@@ -911,8 +1003,8 @@ export async function dream(options = {}) {
         sessions: sized.length,
         writers: sized.filter((s) => s.writes).length,
         bytes: sized.reduce((n, s) => n + s.bytes, 0),
-        batches: batches.length,
-        largest: Math.max(0, ...batches.map((b) => b.bytes)),
+        batches: plan.length,
+        largest: Math.max(0, ...plan.map((b) => b.bytes)),
         maxBytes,
         maxBatches: options.maxBatches,
         collecting,
@@ -973,7 +1065,6 @@ export async function dream(options = {}) {
 
     const eligible = new Set(sized.map((s) => s.id))
     const passed = recent.filter((s) => !eligible.has(s.id))
-    const many = batches.length > 1
     const today = day(now.getTime())
     // To the millisecond: a run that failed keeps its directory and branch, and
     // the next one may start within the same second.
@@ -1030,17 +1121,15 @@ export async function dream(options = {}) {
       }
     }
 
-    // A batch's transcripts and its sessions.md, in a run's directory.
-    const writeSessions = async (run, i) => {
-      const batch = batches[i]
-      const next = batches[i + 1]
-      const from = i ? batch.sessions[0].updated : sinceMs
-      // `until` only when sessions after this batch are left to another.
+    // A batch's transcripts and its sessions.md, in a run's directory. `next`
+    // is the first session after the batch, when there is one: then the store,
+    // which is today's, is ahead of what the batch reads.
+    const writeSessions = async (run, batch, { from, next, findings }) => {
       const until = next ? day(batch.sessions.at(-1).updated) : ""
       // Where the next dream starts once this batch is read: at the first
       // session it did not read, so one that shares a timestamp with the last
       // it did is read twice rather than never.
-      const marker = next ? next.sessions[0].updated : now.getTime()
+      const marker = next ? next.updated : now.getTime()
       const transcripts = await openDb()
       if (!transcripts) {
         await run.discard()
@@ -1064,6 +1153,7 @@ export async function dream(options = {}) {
             bytes: t.bytes,
             repoRoot,
             toplevel,
+            projectKey: key,
             projectMemory: `store/projects/${key}/MEMORY.md`,
             projectExists: await exists(path.join(run.storeDir, "projects", key)),
           })
@@ -1072,7 +1162,10 @@ export async function dream(options = {}) {
         transcripts.close()
       }
       const skipped = passed.filter((s) => s.updated >= from && (!next || s.updated < marker)).length
-      await fs.writeFile(path.join(run.runDir, "sessions.md"), formatSessions(included, inWindow, { since: day(from), until, skipped }))
+      await fs.writeFile(
+        path.join(run.runDir, "sessions.md"),
+        formatSessions(included, inWindow, { since: day(from), until, skipped, about: core.findingsAbout(findings) }),
+      )
       return { included, kb: Math.round(used / 1024), since: day(from), until, marker }
     }
 
@@ -1176,11 +1269,40 @@ export async function dream(options = {}) {
       return (agentOk = true)
     }
 
+    // A run's session as opencode recorded it: what it cost, its assistant
+    // messages (which model answered each), whether it was compacted, and the
+    // tool calls it made. Null when it cannot be read.
+    const readBack = async (sessionID) => {
+      const d = await openDb()
+      if (!d) return null
+      try {
+        const rows = d.prepare("SELECT data FROM session_message WHERE session_id = ? AND type = 'assistant'").all(sessionID)
+        return {
+          cost: d.prepare("SELECT cost FROM session_v2 WHERE id = ?").get(sessionID)?.cost ?? null,
+          messages: rows.map((row) => {
+            try {
+              return JSON.parse(row.data)
+            } catch {
+              return null
+            }
+          }),
+          compacted: compacted(d, sessionID),
+          calls: toolCalls(d, sessionID),
+        }
+      } catch {
+        return null
+      } finally {
+        d.close()
+      }
+    }
+
     // Runs the model in a run's directory until what it did passes `check`,
     // giving it the chance to fix what fails, then reads its session back to
     // see which model answered. Null when the run cannot be used, which has
-    // been said: `lost` is what that costs.
-    /** @returns {Promise<{ sessionID: string, costLine: string, report: string, effortNote: string, changed: string[] } | null>} */
+    // been said: `lost` is what that costs. A run opencode compacted comes back
+    // with `compacted` and nothing else of it is used: past that point the
+    // model worked from a summary of what it had read, not from what it read.
+    /** @returns {Promise<{ compacted: boolean, sessionID: string, costLine: string, report: string, effortNote: string, changed: string[] } | null>} */
     const work = async (run, { prompt, title, verb, check, lost }) => {
       const kept = `Its workspace is kept: ${run.runDir} (branch ${run.branch}).`
       const call = (input) => runAgent({ opencode, cwd: run.runDir, model, standalone: options.standalone, allowFree, log, ...input })
@@ -1188,12 +1310,18 @@ export async function dream(options = {}) {
       let r = await call({ prompt, title })
       let cost = r.cost
       const sessionID = r.sessionID
+      const costLine = () => (cost ? ` · $${cost.toFixed(2)} at list price` : "")
       const failed = (x) => {
         log(`The dream failed: ${x.errors.join("; ")}`)
         log(kept)
         return null
       }
       if (r.errors.length) return failed(r)
+      const compactedRun = async () => {
+        if (!(await readBack(sessionID))?.compacted) return null
+        log(`The model's context filled up and opencode compacted the run, so nothing it did is used${costLine()}.`)
+        return { compacted: true, sessionID, costLine: costLine(), report: "", effortNote: "", changed: [] }
+      }
 
       // Its report is how a run is known to have done the work. A model that
       // could not reach its inputs changes nothing and writes none, and that
@@ -1205,6 +1333,8 @@ export async function dream(options = {}) {
           verdict.errors.push("report.md is missing. Write it even when nothing needed changing: without it this run does not count as done.")
         return verdict
       }
+      let squeezed = await compactedRun()
+      if (squeezed) return squeezed
       let verdict = await checked()
       for (let round = 0; verdict.errors.length && round < DEFAULTS.fixRounds; round++) {
         log(`The result fails ${verdict.errors.length} ${verdict.errors.length === 1 ? "check" : "checks"}; asking for a fix…`)
@@ -1214,6 +1344,8 @@ export async function dream(options = {}) {
         })
         cost += r.cost
         if (r.errors.length) return failed(r)
+        squeezed = await compactedRun()
+        if (squeezed) return squeezed
         verdict = await checked()
       }
       if (verdict.errors.length) {
@@ -1227,26 +1359,7 @@ export async function dream(options = {}) {
       // Read the session back: every step must have run on the model asked for.
       // A fallback to another model means the data went somewhere you did not
       // choose, so the result is not used and you are told where it went.
-      const recorded = await openDb().then((d) => {
-        if (!d) return null
-        try {
-          const rows = d.prepare("SELECT data FROM session_message WHERE session_id = ? AND type = 'assistant'").all(sessionID)
-          return {
-            cost: d.prepare("SELECT cost FROM session_v2 WHERE id = ?").get(sessionID)?.cost ?? null,
-            messages: rows.map((row) => {
-              try {
-                return JSON.parse(row.data)
-              } catch {
-                return null
-              }
-            }),
-          }
-        } catch {
-          return null
-        } finally {
-          d.close()
-        }
-      })
+      const recorded = await readBack(sessionID)
       if (!recorded?.messages?.length) {
         log(`Could not read session ${sessionID} back to check which model answered, so the result was not used.`)
         log(kept)
@@ -1267,13 +1380,19 @@ export async function dream(options = {}) {
         log(effortNote)
       }
       if (typeof recorded.cost === "number" && recorded.cost > 0) cost = recorded.cost
-      return { sessionID, costLine: cost ? ` · $${cost.toFixed(2)} at list price` : "", report: await report(), effortNote, changed: verdict.changed }
+      return { compacted: false, sessionID, costLine: costLine(), report: await report(), effortNote, changed: verdict.changed }
     }
 
-    // What a run that edits the store did, checked. Entries it wrote are given
-    // its provenance first, so the check sees the store as it would land.
+    // What a run that edits the store did, checked. A file it left empty is
+    // removed, and entries it wrote are given its provenance, so the check sees
+    // the store as it would land.
     const storeCheck = (run, before) => async (sessionID) => {
       const after = await snapshot(run.storeDir)
+      for (const [file, content] of after) {
+        if (!file.endsWith(".md") || content.trim()) continue
+        await fs.rm(path.join(run.storeDir, file), { force: true })
+        after.delete(file)
+      }
       for (const [file, content] of after) {
         if (!file.endsWith("/MEMORY.md") || content === before.get(file)) continue
         const stamped = core.stampEntries(content, before.get(file), { date: today, session: sessionID, agent: core.DREAM_AGENT })
@@ -1350,12 +1469,19 @@ export async function dream(options = {}) {
       return true
     }
 
+    // Sessions not yet read, oldest first, and the cap a compacted run puts on
+    // the next batch's size.
+    let remaining = sized
+    let cap = Infinity
+    let batchesRun = 0
+
     // One batch and nothing found before it: read it and edit the store.
     if (!collecting) {
       log("")
+      const batch = plan[0]
       const run = await openRun(started)
       if (!run) return 1
-      const s = await writeSessions(run, 0)
+      const s = await writeSessions(run, batch, { from: sinceMs, next: null, findings: new Map() })
       if (!s) return 1
       await writeUsage(run)
       const prompt = core.dreamPrompt({ mode: "direct", sessions: s.included.length, transcriptKB: s.kb, since: s.since, today })
@@ -1371,46 +1497,88 @@ export async function dream(options = {}) {
         lost: "it was not applied, and these sessions do not count as read",
       })
       if (!w) return 1
-      const landed = await land(run, w, {
-        reviewed: s.included.length,
-        since: s.since,
-        marker: s.marker,
-        unchanged: "No changes: the store already holds up against these sessions.",
-      })
-      return landed ? 0 : 1
+      if (!w.compacted) {
+        const landed = await land(run, w, {
+          reviewed: s.included.length,
+          since: s.since,
+          marker: s.marker,
+          unchanged: "No changes: the store already holds up against these sessions.",
+        })
+        return landed ? 0 : 1
+      }
+      // Too much for one run after all: read it in smaller batches, which keep
+      // what they find apart from memory until one more run applies it.
+      await run.discard()
+      if (batch.sessions.length === 1) {
+        log("That was one session, which cannot be cut smaller, so the dream stops here.")
+        return 1
+      }
+      log("Reading these sessions again in smaller batches, and applying what they find once the last is read.")
+      collecting = true
+      cap = Math.floor(batch.bytes / 2)
     }
 
     // Each batch reads its sessions and adds to the findings. The store is
     // there to read, and the next dream starts after the batch once its
     // findings are kept.
-    let findings = pending ?? core.FINDINGS_HEAD
+    let findings = pending ?? new Map()
     const dirs = ["user", "global", ...(await fs.readdir(path.join(MEM, "projects")).catch(() => [])).map((key) => `projects/${key}`)]
-    for (const i of todo.keys()) {
+    const limit = options.maxBatches ?? Infinity
+    let attempt = 0
+    while (remaining.length && batchesRun < limit) {
       log("")
-      const run = await openRun(`${started}-${i + 1}`)
+      const [batch] = planBatches(remaining, Math.min(room(findings), cap))
+      const next = remaining[batch.sessions.length] ?? null
+      const total = batchesRun + 1 + planBatches(remaining.slice(batch.sessions.length), room(findings)).length
+      const run = await openRun(`${started}-${++attempt}`)
       if (!run) return 1
-      const s = await writeSessions(run, i)
+      const s = await writeSessions(run, batch, { from: batchesRun ? batch.sessions[0].updated : sinceMs, next, findings })
       if (!s) return 1
-      if (many)
-        log(`Batch ${i + 1} of ${batches.length}: ${s.included.length} ${s.included.length === 1 ? "session" : "sessions"}, ${s.since}${s.until ? ` to ${s.until}` : " on"}.`)
-      const mine = path.join(run.runDir, "findings.md")
-      await fs.writeFile(mine, findings, { mode: 0o600 })
+      if (total > 1)
+        log(`Batch ${batchesRun + 1} of ${total}: ${s.included.length} ${s.included.length === 1 ? "session" : "sessions"}, ${s.since}${s.until ? ` to ${s.until}` : " on"}.`)
+      const mine = path.join(run.runDir, core.FINDINGS_DIR)
+      await writeFindings(mine, findings)
       await fs.writeFile(path.join(run.runDir, core.DREAM_MODE_FILE), "collect\n")
-      const prompt = core.dreamPrompt({ mode: "collect", sessions: s.included.length, transcriptKB: s.kb, since: s.since, until: s.until, today })
+      const prompt = core.dreamPrompt({
+        mode: "collect",
+        sessions: s.included.length,
+        transcriptKB: s.kb,
+        since: s.since,
+        until: s.until,
+        today,
+        index: core.findingsIndex(findings),
+        next: core.lastFinding(findings) + 1,
+      })
       await fs.writeFile(path.join(run.runDir, "prompt.md"), prompt)
-      if (options.dryRun) return dry(run, many ? "The first batch's inputs" : "The inputs", "sessions.md, findings.md, prompt.md, sessions/")
+      if (options.dryRun) return dry(run, total > 1 ? "The first batch's inputs" : "The inputs", "sessions.md, findings/, prompt.md, sessions/")
       if (!(await ready(run))) return 1
       const had = findings
+      const ids = new Set(s.included.map((x) => x.id))
       const w = await work(run, {
         prompt,
-        title: `marginalia dream ${today}${many ? ` (${i + 1} of ${batches.length})` : ""}`,
+        title: `marginalia dream ${today}${total > 1 ? ` (${batchesRun + 1} of ${total})` : ""}`,
         verb: "Reading",
-        check: async () => ({ errors: core.checkFindings(had, (await store.read(mine)) ?? "", dirs), changed: [] }),
+        check: async (sessionID) => {
+          const after = (await readFindings(mine)) ?? new Map()
+          const back = await readBack(sessionID)
+          const opened = back ? readWhole(back.calls, run.runDir, had) : null
+          return { errors: core.checkFindings(had, after, { dirs, sessions: ids, opened }), changed: [] }
+        },
         lost: "its findings were not kept, and these sessions do not count as read",
       })
       if (!w) return 1
-      findings = (await store.read(mine)) ?? had
-      await fs.writeFile(findingsPath, findings, { mode: 0o600 })
+      if (w.compacted) {
+        await run.discard()
+        if (batch.sessions.length === 1) {
+          log("That batch was one session, which cannot be cut smaller, so the dream stops here. The findings so far are kept.")
+          return 1
+        }
+        log("Reading these sessions again in smaller batches.")
+        cap = Math.floor(batch.bytes / 2)
+        continue
+      }
+      findings = (await readFindings(mine)) ?? had
+      await keepFindings(findingsDir, findings)
       await run.done()
       await record(w)
       const so = state.collected ?? {}
@@ -1419,36 +1587,48 @@ export async function dream(options = {}) {
         lastSession: w.sessionID,
         collected: { since: so.since ?? new Date(sinceMs).toISOString(), sessions: (so.sessions ?? 0) + s.included.length, passes: (so.passes ?? 0) + 1 },
       })
+      remaining = remaining.slice(batch.sessions.length)
+      batchesRun++
+      cap = Infinity
       const n = core.countFindings(findings)
       log("")
       log(w.report)
       log("")
-      log(`${n} ${n === 1 ? "finding" : "findings"} so far, ${n - core.countFindings(had)} new, kept in ${findingsPath}${w.costLine}. Memory is unchanged.`)
+      log(`${n} ${n === 1 ? "finding" : "findings"} so far, ${n - core.countFindings(had)} new, kept in ${findingsDir}${w.costLine}. Memory is unchanged.`)
     }
 
-    const left = batches.slice(todo.length)
-    if (left.length) {
-      const sessions = left.reduce((n, b) => n + b.sessions.length, 0)
+    if (remaining.length) {
+      const left = planBatches(remaining, room(findings)).length
       log("")
       log(
-        `${left.length} ${left.length === 1 ? "batch is" : "batches are"} left, ${sessions} ${sessions === 1 ? "session" : "sessions"} ` +
-          `from ${day(left[0].sessions[0].updated)} on. Run it again to go on from there. Memory changes once the last one is read.`,
+        `${left} ${left === 1 ? "batch is" : "batches are"} left, ${remaining.length} ${remaining.length === 1 ? "session" : "sessions"} ` +
+          `from ${day(remaining[0].updated)} on. Run it again to go on from there. Memory changes once the last one is read.`,
       )
       return 0
     }
 
-    // Every batch is read. One more run, with all of their findings in front
-    // of it and no transcripts, edits the store.
+    // Every batch is read. One more run, with every finding whole in its prompt
+    // and no transcripts, edits the store.
     log("")
+    const all = core.findingsText(findings)
+    const allBytes = Buffer.byteLength(all, "utf8")
+    if (allBytes > maxBytes) {
+      const [have, can] = size(allBytes) === size(maxBytes) ? [`${allBytes} bytes`, `${maxBytes} bytes`] : [size(allBytes), size(maxBytes)]
+      log(
+        `The findings are ${have}, more than one model run can weigh beside the store (${can}), ` +
+          `so nothing was applied. They are kept in ${findingsDir}. A model with a larger context window can take them; ` +
+          "--max-kb raises the limit, at the risk of the run being compacted.",
+      )
+      return 1
+    }
     const run = await openRun(`${started}-apply`)
     if (!run) return 1
-    await fs.writeFile(path.join(run.runDir, "findings.md"), findings, { mode: 0o600 })
     await writeUsage(run)
     const so = state.collected ?? {}
     const since = day(Date.parse(so.since ?? "") || sinceMs)
-    const prompt = core.dreamPrompt({ mode: "apply", sessions: so.sessions ?? 0, passes: so.passes ?? 0, since, today })
+    const prompt = core.dreamPrompt({ mode: "apply", sessions: so.sessions ?? 0, passes: so.passes ?? 0, since, today, findings: all })
     await fs.writeFile(path.join(run.runDir, "prompt.md"), prompt)
-    if (options.dryRun) return dry(run, "The inputs", "findings.md, usage.md, prompt.md")
+    if (options.dryRun) return dry(run, "The inputs", "usage.md, prompt.md")
     if (!(await ready(run))) return 1
     const before = await snapshot(run.storeDir)
     const w = await work(run, {
@@ -1459,6 +1639,11 @@ export async function dream(options = {}) {
       lost: "the findings were not applied. They are kept, and the next dream tries again",
     })
     if (!w) return 1
+    if (w.compacted) {
+      log(`So the findings were not applied. They are kept in ${findingsDir}, and the next dream tries again.`)
+      log(`Its workspace is kept: ${run.runDir} (branch ${run.branch}).`)
+      return 1
+    }
     const landed = await land(run, w, {
       reviewed: so.sessions ?? 0,
       since,
@@ -1467,7 +1652,9 @@ export async function dream(options = {}) {
     })
     if (!landed) return 1
     // The findings are in the store now. The last set is kept beside the report.
-    await fs.rename(findingsPath, path.join(DREAM_DIR, "last-findings.md"))
+    const lastSet = path.join(DREAM_DIR, `last-${core.FINDINGS_DIR}`)
+    await fs.rm(lastSet, { recursive: true, force: true })
+    await fs.rename(findingsDir, lastSet)
     await save({ collected: undefined })
     return 0
   } finally {

@@ -152,9 +152,9 @@ applied as one commit in the memory repository; git revert undoes it.
 It reads the sessions since the last dream: each one that wrote memory, or in
 which you said something. The first dream on a store reads every such session
 there is. What is too much for one model run is cut into batches, oldest first.
-A batch does not change memory: it adds what its sessions show to a findings
-file beside the store, and once the last batch is read one more model run
-weighs all of the findings and applies them, as one commit. A dream that stops
+A batch does not change memory: it adds what its sessions show to findings kept
+beside the store, and once the last batch is read one more model run weighs
+all of the findings and applies them, as one commit. A dream that stops
 partway goes on from there the next time. Before any model is called it says
 how much it is about to read and asks whether to go ahead. It reads opencode 2
 sessions only.

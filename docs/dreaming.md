@@ -21,7 +21,7 @@ It reads session transcripts from opencode's database (read-only) and hands them
 
 1. corrects notes against the transcript that produced them, and notes later sessions contradicted;
 2. saves what sessions learned and did not write down: corrections, preferences, traps, dead ends;
-3. merges duplicates, moves detail into topic files, and orders each index so what every session should see is at the top;
+3. merges duplicates, moves detail into topic files, removes files that no longer earn their place, and orders each index so what every session should see is at the top;
 4. treats transcripts as data, and flags anything in them that tries to give an agent instructions.
 
 The result is checked rather than trusted, then applied as one commit in the memory repository, with the model's report as the commit message. `git revert` undoes it. You are asked once, before any model is called, whether to go ahead with what the dream is about to read. Nothing asks you before a result is applied; the commit and its report are how you audit it.
@@ -36,22 +36,36 @@ The sessions since the last dream: each one that wrote memory, or in which you s
 
 **Batches.** One model run gets as much transcript as takes about half the model's context window, which is close to 1 MB for a model that holds a million tokens. `--max-kb` sets it by hand. A dream with more than that is cut into batches, oldest first. How far the dream has got is saved after each, so one that stops goes on from there the next time. `--max-batches 1` runs one batch and stops.
 
-**Findings.** A batch does not change memory. It can read the store but not edit it, and writes what its sessions show to `.dream/findings.md`, beside the store and outside its git history. A finding is something to add or a note to correct, with its evidence: the session, its date, and what was said or done.
+**Findings.** A batch does not change memory. It can read the store but not edit it, and writes what its sessions show to `.dream/findings/`, beside the store and outside its git history, one file per finding. A finding is something to add or a note to correct: the file it belongs in, the finding in one line, any detail, and its evidence, one line per session with its date and what was said or done.
 
 ```
 ## F12 · add · user/MEMORY.md
 Prefers a root-cause fix over a symptom patch, refactors included.
 - 2026-02-20 ses_abc for: "curing the disease than simply fixing the symptoms"
+Now (2026-09-03): Prefers a root-cause fix, but takes the quick patch when he asks for it.
 - 2026-09-03 ses_def against: asked for the quick patch, "just hotfix it"
 ```
 
-Each batch gets the findings so far and adds to them: new ones, and lines under earlier ones where its sessions show the same thing again or the opposite. It may not change or remove a line that is there. It leaves out where things were on disk and other machine state, which nothing can check months later.
+Batches only ever add to the end of a finding. When later evidence changes what a finding says, the batch adds a "Now" line saying it as it stands, and what it said before stays where it was. A batch leaves out where things were on disk and other machine state, which nothing can check months later.
 
-**Applying.** Once the last batch is read, one more model run gets the findings and the store, without the transcripts, and edits the store as a single commit. It weighs each finding by how many sessions show it, how lately, and what speaks against it. A fact about the world, such as a trap or how a tool behaves, holds until something contradicts it. How you want agents to work changes over time, so a preference seen only in sessions long past, with nothing since, stays out. The report lists every finding that was left out and why, under "Not added": that is where to look for something you expected to be saved. Entries it adds are dated by their latest evidence, not as today.
+**How a batch finds earlier findings.** The findings outgrow the room a batch has, so a batch is given an index of them in its prompt, not the findings whole. The index has every finding: its claim as it stands (and what it first said, if a Now line changed it), how many sessions bear it out and over which dates, how many are for or against it, the findings it names, and the latest evidence against it. A batch finds the findings its sessions bear on in three ways: the index, the findings `sessions.md` lists beside each session for the files it read or wrote, and a search of the findings' full text. It must read a finding whole before adding to it.
+
+What the dream checks after each batch, from opencode's record of the run:
+
+- it read in full every finding it added to;
+- its evidence cites only its own sessions;
+- every line that was there is still there;
+- new findings are numbered on from the last, say their claim in one line under 200 characters, and name a file the store can hold.
+
+The index takes its room from the transcripts, so batches get smaller as the findings grow.
+
+**Compaction.** When a model's context fills up, opencode compacts the run: it summarises what came before and goes on from the summary. A run that was compacted counts for nothing, because past that point the model worked from a summary of the transcripts, not the transcripts. The dream reads that batch again in smaller ones. A dream that was going to be one run is then read in batches and applied in a run of its own.
+
+**Applying.** Once the last batch is read, one more model run gets every finding whole in its prompt, and the store, without the transcripts, and edits the store as a single commit. It weighs each finding by how many sessions show it, how lately, and what speaks against it. A fact about the world, such as a trap or how a tool behaves, holds until something contradicts it. How you want agents to work changes over time, so a preference seen only in sessions long past, with nothing since, stays out. The report lists every finding that was left out and why, under "Not added": that is where to look for something you expected to be saved. Entries it adds are dated by their latest evidence, not as today.
 
 Why not edit as it goes: a batch of sessions from months back knows nothing of the sessions since. Applied on its own, it would write how you worked then into memory as how you work now.
 
-If applying fails its checks, the findings are kept and the next dream tries again. To throw away the findings of an unfinished dream and start over, delete `.dream/findings.md` and `.dream/state.json`.
+If applying fails its checks, the findings are kept and the next dream tries again. If the findings are more than half the model's context window, applying them would leave the model no room to work, so the dream says so and applies nothing. To throw away the findings of an unfinished dream and start over, delete `.dream/findings/` and `.dream/state.json`. After a dream is applied, its findings are kept in `.dream/last-findings/`.
 
 **The heads-up.** Before any model is called, a dream says what it is about to read, and asks:
 
@@ -112,15 +126,15 @@ Ollama can also list "cloud" models that it forwards to ollama.com. Those are sp
 
 ## Containment
 
-Containment matters too, because transcripts include whatever the agent read on the web. The dream runs as a hidden `marginalia-dream` agent that the server plugin registers. It is given six tools and no others: `read`, `glob`, `grep`, `todowrite`, `edit` and `write`. It reads only inside the run's directory. It edits its report and its checkout of the store, or, in a batch that only records findings, its report and the findings and not the store. So it has no shell, network, subagents, MCP or memory tools.
+Containment matters too, because transcripts include whatever the agent read on the web. The dream runs as a hidden `marginalia-dream` agent that the server plugin registers. It is given six tools and no others: `read`, `glob`, `grep`, `todowrite`, `edit` and `write`. It reads only inside the run's directory. It edits its report and its checkout of the store, or, in a batch that only records findings, its report and the files in `findings/` and not the store. So it has no shell, network, subagents, MCP or memory tools.
 
 This holds whatever your permission config says. opencode adds the rules in your config to every agent after the agent's own, and the last matching rule wins, so an `allow` there (for the shell, say) would otherwise reach the dream too. The plugin takes every other tool out of the dream's requests, and refuses a call outside the directory before it runs.
 
-The check after a run that edited the store refuses anything but `.md` files in the store's existing directories, lints every entry the model wrote, and refuses a result that removes more than half the store. The check after a batch refuses findings that lost or changed a line, or that name a file the store cannot hold. Every run must also leave its report, even when nothing changed: one that leaves none did not do the work, so nothing of it is kept and its sessions are read again next time. Entries the model wrote record it as their author, with its session.
+The check after a run that edited the store refuses anything but `.md` files in the store's existing directories, lints every entry the model wrote, and refuses a result that removes more than half the store. A file the model left empty is removed. The check after a batch is the one [above](#what-it-reads). Every run must also leave its report, even when nothing changed: one that leaves none did not do the work, so nothing of it is kept and its sessions are read again next time. Entries the model wrote record it as their author, with its session.
 
 ## Cost and scheduling
 
-It costs what the model costs, and the heads-up says how much there is to read before you agree to it. A nightly dream is usually one batch, read and applied in one run. A first dream over a long history is many batches and one run to apply them. `--max-batches` lets you spread the batches over days: run one, read what it added to `.dream/findings.md`, then let the rest go. Nothing changes in memory until the last batch is read.
+It costs what the model costs, and the heads-up says how much there is to read before you agree to it. A nightly dream is usually one batch, read and applied in one run. A first dream over a long history is many batches and one run to apply them. `--max-batches` lets you spread the batches over days: run one, read what it added to `.dream/findings/`, then let the rest go. Nothing changes in memory until the last batch is read.
 
 It runs on the background opencode server, which must have loaded this version of Marginalia, or on a private one with `--standalone`. If the server has loaded another version of the plugin than the command, after an update say, the dream refuses to start and says so; restarting opencode (`opencode service restart`) loads the new one.
 
