@@ -715,12 +715,12 @@ const opencodeEnv = (cwd, allowFree = false) => ({ ...process.env, PWD: cwd, ...
 // pipe: opencode truncates piped output at 128KiB, and a model catalog with
 // several providers is bigger than that. The body is never logged: a
 // provider's settings can carry its API key.
-async function apiGet({ opencode, cwd, standalone, allowFree, path: route }) {
+async function apiGet({ opencode, cwd, standalone, allowFree, path: route, params = [] }) {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), "marginalia-api-"))
   const file = path.join(dir, "body.json")
   const fd = await fs.open(file, "w", 0o600)
   try {
-    const r = spawnSync(opencode, ["api", "get", route, ...(standalone ? ["--standalone"] : [])], {
+    const r = spawnSync(opencode, ["api", "get", route, ...params.flatMap((p) => ["--param", p]), ...(standalone ? ["--standalone"] : [])], {
       cwd,
       env: opencodeEnv(cwd, allowFree),
       stdio: ["ignore", fd.fd, "pipe"],
@@ -738,8 +738,11 @@ async function apiGet({ opencode, cwd, standalone, allowFree, path: route }) {
   }
 }
 
+// Chat models, asked for by name: on 2.5.1 `opencode api get /api/model` with no
+// types lists no models at all, though the route's documentation says chat is
+// the default (measured 2026-12-14).
 async function modelCatalog(input) {
-  const { body, why } = await apiGet({ ...input, path: "/api/model" })
+  const { body, why } = await apiGet({ ...input, path: "/api/model", params: ["types=chat"] })
   if (why) return { catalog: null, why }
   return Array.isArray(body) ? { catalog: body, why: null } : { catalog: null, why: "the model catalog was not a list" }
 }

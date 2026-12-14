@@ -892,7 +892,7 @@ describe("marginalia dream refuses before reading anything", () => {
     expect(r.out).toContain("may keep them and train on them")
     // Past the model check: it got as far as the (missing) session database.
     expect(r.out).toContain("Cannot open the opencode database")
-    expect(fs.readFileSync(calls, "utf8").trim().split("\n")).toEqual(["api get /api/model FREE=", "api get /api/provider FREE="])
+    expect(fs.readFileSync(calls, "utf8").trim().split("\n")).toEqual(["api get /api/model --param types=chat FREE=", "api get /api/provider FREE="])
   })
   test("an effort level the model lacks, or two that disagree, stop it before anything is read", () => {
     const bad = run("--model", "anthropic/claude-opus-5-5", "--effort", "extreme")
@@ -913,7 +913,7 @@ describe("marginalia dream refuses before reading anything", () => {
   test("asks opencode with free models disabled, and asks nothing else", () => {
     fs.rmSync(calls, { force: true })
     run("--model", "opencode/big-pickle")
-    expect(fs.readFileSync(calls, "utf8").trim().split("\n")).toEqual(["api get /api/model FREE=1", "api get /api/provider FREE=1"])
+    expect(fs.readFileSync(calls, "utf8").trim().split("\n")).toEqual(["api get /api/model --param types=chat FREE=1", "api get /api/provider FREE=1"])
   })
 })
 
@@ -1044,7 +1044,8 @@ const argv = process.argv.slice(2)
 const [a, , c] = argv
 const say = (v) => console.log(JSON.stringify(v))
 const AGENT = ${JSON.stringify(core.DREAM_AGENT)}
-if (a === "api" && c === "/api/model") say([{ ...${JSON.stringify(CATALOG[0])}, limit: { context: Number(process.env.FAKE_CONTEXT ?? 1000000) } }])
+// As 2.5.1 does: no models at all unless their type is asked for.
+if (a === "api" && c === "/api/model") say(argv.includes("types=chat") ? [{ ...${JSON.stringify(CATALOG[0])}, limit: { context: Number(process.env.FAKE_CONTEXT ?? 1000000) } }] : [])
 else if (a === "api") say([])
 else if (a === "debug") say([{ id: AGENT, description: process.env.FAKE_OLD_SERVER ? "Reviews memory." : ${JSON.stringify(core.DREAM_DESCRIPTION)} }])
 else if (a === "run") run()
