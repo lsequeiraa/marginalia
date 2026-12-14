@@ -513,7 +513,7 @@ describe("dreamPrompt", () => {
     for (const p of [prompt, apply]) expect(p).toContain("it becomes the commit title")
   })
   test("says how to remove a file", () => {
-    for (const p of [prompt, apply]) expect(p).toContain("To remove a file, leave it empty")
+    for (const p of [prompt, apply]) expect(p).toContain("To remove a topic file, leave it empty")
   })
 })
 
@@ -1112,7 +1112,10 @@ function run() {
     summary = "Apply " + found.length + " findings"
   } else if (kind === "direct" && !resumed && mode !== "quiet" && mode !== "lost") {
     fs.appendFileSync(index, "- The deploy lesson from pass " + n + ".\n")
-    if (mode === "empty") fs.writeFileSync("store/global/old-topic.md", "")
+    if (mode === "empty") {
+      fs.writeFileSync("store/global/old-topic.md", "")
+      fs.writeFileSync("store/user/MEMORY.md", "")
+    }
     summary = "Add the lesson from pass " + n
   }
   // A model that edits its copy of the store all the same.
@@ -1226,10 +1229,11 @@ function run() {
     expect(t.run(...MODEL, "--yes").out).toContain("Nothing to do.")
   }, 60_000)
 
-  test("a file the dream leaves empty is removed with the rest of its commit", () => {
+  test("a topic file the dream leaves empty is removed with the rest of its commit, and an index never is", () => {
     const t = setup({ mode: "empty" })
     expect(t.run(...MODEL, "--yes").out).toContain("Applied as")
     expect(fs.existsSync(path.join(t.mem, "global", "old-topic.md"))).toBe(false)
+    expect(fs.existsSync(path.join(t.mem, "user", "MEMORY.md"))).toBe(true)
     expect(spawnSync("git", ["-C", t.mem, "show", "--stat", "--format=", "HEAD"], { encoding: "utf8" }).stdout).toContain("global/old-topic.md")
   }, 60_000)
 

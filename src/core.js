@@ -746,7 +746,8 @@ const EDIT_RULES = `- Keep the <!-- --> comment on every entry you keep; when me
   "currently", "for now" or "today", no credentials.
 - Only .md files under store/user, store/global and the existing
   store/projects/* directories. Do not create project directories.
-- To remove a file, leave it empty: it is deleted when you finish.
+- To remove a topic file, leave it empty: it is deleted when you finish. An
+  index (MEMORY.md) is never removed.
 - Do not rewrite for style. A correct note in the right place stays as it is;
   a small correct diff beats a large one. If nothing needs changing, change
   nothing.`

@@ -1493,13 +1493,13 @@ async function dreamOn(options, server) {
       return { compacted: false, sessionID, costLine: costLine(), report: await report(), effortNote, changed: verdict.changed }
     }
 
-    // What a run that edits the store did, checked. A file it left empty is
-    // removed, and entries it wrote are given its provenance, so the check sees
-    // the store as it would land.
+    // What a run that edits the store did, checked. A topic file it left empty
+    // is removed (an index never is), and entries it wrote are given its
+    // provenance, so the check sees the store as it would land.
     const storeCheck = (run, before) => async (sessionID) => {
       const after = await snapshot(run.storeDir)
       for (const [file, content] of after) {
-        if (!file.endsWith(".md") || content.trim()) continue
+        if (!file.endsWith(".md") || file.endsWith("/MEMORY.md") || content.trim()) continue
         await fs.rm(path.join(run.storeDir, file), { force: true })
         after.delete(file)
       }

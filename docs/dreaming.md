@@ -130,7 +130,7 @@ Containment matters too, because transcripts include whatever the agent read on 
 
 This holds whatever your permission config says. opencode adds the rules in your config to every agent after the agent's own, and the last matching rule wins, so an `allow` there (for the shell, say) would otherwise reach the dream too. The plugin takes every other tool out of the dream's requests, and refuses a call outside the directory before it runs.
 
-The check after a run that edited the store refuses anything but `.md` files in the store's existing directories, lints every entry the model wrote, and refuses a result that removes more than half the store. A file the model left empty is removed. The check after a batch is the one [above](#what-it-reads). Every run must also leave its report, even when nothing changed: one that leaves none did not do the work, so nothing of it is kept and its sessions are read again next time. Entries the model wrote record it as their author, with its session.
+The check after a run that edited the store refuses anything but `.md` files in the store's existing directories, lints every entry the model wrote, and refuses a result that removes more than half the store. A topic file the model left empty is removed; an index never is. The check after a batch is the one [above](#what-it-reads). Every run must also leave its report, even when nothing changed: one that leaves none did not do the work, so nothing of it is kept and its sessions are read again next time. Entries the model wrote record it as their author, with its session.
 
 ## Cost and scheduling
 
