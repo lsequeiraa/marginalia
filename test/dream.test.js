@@ -1087,6 +1087,7 @@ function run() {
   let summary = "Change nothing"
   const db = new Database(process.env.OPENCODE_DB)
   if (!resumed) db.prepare("INSERT INTO session_v2 VALUES (?, ?, ?, ?, ?, ?, ?, ?)").run(sessionID, "dream", process.cwd(), AGENT, null, Date.now(), Date.now(), 0.5)
+  if (mode === "retry" && !resumed) say({ type: "retry", sessionID, attempt: 1, nextRetryAt: Date.parse("2026-12-14T21:20:00"), error: { message: "This request would exceed your account's rate limit." } })
   // Too much at once: opencode summarises and goes on from the summary.
   const squeezed = mode === "compact" && kind !== "apply" && sessions.length > 1 && !resumed
   if (squeezed) db.prepare("INSERT INTO session_message VALUES (?, ?, ?, ?, ?, ?)").run("msg_c_" + n, sessionID, "compaction", 1, Date.now(), JSON.stringify({ summary: "In short." }))
@@ -1532,6 +1533,13 @@ function run() {
     expect(used.some((l) => l.startsWith("run "))).toBe(true)
     expect(used.some((l) => l.startsWith("debug agents"))).toBe(true)
   }, 120_000)
+
+  test("says when opencode is waiting to retry a step the provider refused", () => {
+    const t = setup({ mode: "retry" })
+    const r = t.run(...MODEL, "--yes")
+    expect(r.code).toBe(0)
+    expect(r.out).toContain("  opencode will try again at 21:20 (attempt 1): This request would exceed your account's rate limit.")
+  }, 60_000)
 
   test("refuses a server that is running another version of the plugin", () => {
     const t = setup({ env: { FAKE_OLD_SERVER: "1" } })

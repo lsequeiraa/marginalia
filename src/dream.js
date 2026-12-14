@@ -674,6 +674,12 @@ function runAgent({ opencode, cwd, prompt, model, server = null, allowFree, sess
         const input = e.part?.state?.input ?? {}
         const target = input.path ?? input.pattern ?? input.query ?? ""
         log(`  ${e.part?.tool}${target ? ` ${String(target).slice(0, 100)}` : ""}${e.part?.state?.status === "error" ? "  (failed)" : ""}`)
+      } else if (e.type === "retry") {
+        // The provider refused a step and opencode waits to try again, which on
+        // a subscription's usage limit can be hours: said, so a dream that is
+        // waiting does not look stuck.
+        const at = Number(e.nextRetryAt) ? ` at ${new Date(Number(e.nextRetryAt)).toTimeString().slice(0, 5)}` : ""
+        log(`  opencode will try again${at} (attempt ${e.attempt ?? "?"}): ${e.error?.message ?? "the provider refused the request"}`)
       } else if (e.type === "step_finish") cost += Number(e.part?.cost) || 0
       else if (e.type === "text") text = e.part?.text ?? text
       else if (e.type === "error") errors.push(e.error?.message ?? e.error?.data?.message ?? JSON.stringify(e.error ?? e))
