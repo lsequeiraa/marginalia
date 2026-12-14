@@ -2,7 +2,12 @@
 // and `marginalia dream`. Nothing here writes to it.
 //
 // opencode 2 keeps sessions in `session_v2` and `session_message` (one JSON row
-// per message: user, assistant, synthetic, compaction, ...). Sessions recorded
+// per message: user, assistant, synthetic, compaction, ...). Since 2.4 it writes
+// each part of an assistant message (text, tool call, reasoning) as a row of
+// its own in `session_part` and leaves the message row an empty envelope; rows
+// written before that hold their parts inline, and a message can have both. It
+// reads as its part rows in order, then what it holds inline, which is how
+// opencode reads it (SessionHistory.withParts, read at 2.5.1). Sessions recorded
 // by opencode 1 are in the legacy `session` / `message` / `part` tables, and
 // not all of them were converted, so a lookup by id tries v2 first and falls
 // back to v1. Listing sessions and rendering transcripts, which is all a dream
@@ -138,10 +143,11 @@ export function recentSessions(db, since, { exclude = () => false } = {}) {
     .filter((s) => !exclude(s))
 }
 
-// Every memory tool call since `since` (ms), across all sessions. One scan of
-// the message table, narrowed by its time index; on a large database this is
-// the slow part of a dream, and a first dream, whose window is everything,
-// waits most of a minute for it on ten gigabytes.
+// Every memory tool call since `since` (ms), across all sessions, oldest first.
+// One scan of the message table, narrowed by its time index, and one of the
+// part rows; on a large database this is the slow part of a dream, and a first
+// dream, whose window is everything, waits most of a minute for it on ten
+// gigabytes.
 export function memoryCalls(db, since) {
   if (!hasTable(db, "session_message")) return []
   const rows = db
@@ -154,6 +160,19 @@ export function memoryCalls(db, since) {
           AND json_extract(j.value, '$.name') LIKE 'memory\\_%' ESCAPE '\\'`,
     )
     .all(since)
+  if (hasTable(db, "session_part"))
+    rows.push(
+      ...db
+        .prepare(
+          `SELECT p.session_id AS session, p.time_created AS at, s.directory AS directory, p.data AS part
+             FROM session_part p JOIN session_v2 s ON s.id = p.session_id
+            WHERE p.time_created >= ? AND p.type = 'tool'
+              AND p.data LIKE '%"name":"memory\\_%' ESCAPE '\\'
+              AND json_extract(p.data, '$.name') LIKE 'memory\\_%' ESCAPE '\\'`,
+        )
+        .all(since),
+    )
+  rows.sort((a, b) => a.at - b.at)
   return rows.map((r) => {
     const part = json(r.part) ?? {}
     return {
@@ -186,6 +205,8 @@ export function topicInjections(db, since) {
         WHERE m.time_created >= ? AND m.type = 'assistant' AND m.data LIKE '%Memory for %'`,
     )
     .all(since)
+  if (hasTable(db, "session_part"))
+    rows.push(...db.prepare(`SELECT data FROM session_part WHERE time_created >= ? AND type = 'tool' AND data LIKE '%Memory for %'`).all(since))
   const counts = new Map()
   const re = /Memory for [^\n]*? \(((?:user|global|project)\/[^)\s]+\.md)\):/g
   for (const r of rows) for (const m of String(r.data).matchAll(re)) counts.set(m[1], (counts.get(m[1]) ?? 0) + 1)
@@ -208,6 +229,47 @@ const clip = (s, n) => {
   return t.length > n ? `${t.slice(0, n)}… [${t.length - n} more chars]` : t
 }
 
+// A session's messages in order, each assistant one with its parts in
+// `data.content`: its part rows first, then what it holds inline.
+/** @returns {{ id: string, type: string, data: any }[]} */
+function messagesOf(db, id) {
+  const rows = db.prepare("SELECT id, type, data FROM session_message WHERE session_id = ? ORDER BY seq").all(id)
+  const parts = new Map()
+  if (hasTable(db, "session_part"))
+    for (const p of db.prepare("SELECT message_id, type, data FROM session_part WHERE session_id = ? ORDER BY message_id, ordinal").all(id)) {
+      const part = { ...json(p.data), type: p.type }
+      const list = parts.get(p.message_id)
+      if (list) list.push(part)
+      else parts.set(p.message_id, [part])
+    }
+  return rows.map((row) => {
+    const data = json(row.data) ?? {}
+    const own = parts.get(row.id)
+    if (row.type !== "assistant" || !own) return { id: row.id, type: row.type, data }
+    return { id: row.id, type: row.type, data: { ...data, content: [...own, ...(Array.isArray(data.content) ? data.content : [])] } }
+  })
+}
+
+/**
+ * Every tool call a session made, in order: what a dream's own run did, read
+ * back to check it.
+ * @returns {{ name: string, input: any, output: string, ok: boolean }[]}
+ */
+export function toolCalls(db, id) {
+  if (!hasTable(db, "session_message")) return []
+  return messagesOf(db, id)
+    .filter((m) => m.type === "assistant")
+    .flatMap((m) => (m.data.content ?? []).filter((p) => p?.type === "tool"))
+    .map((p) => ({ name: String(p.name), input: p.state?.input ?? {}, output: contentText(p.state?.content), ok: p.state?.status === "completed" }))
+}
+
+// Whether opencode compacted a session: summarised what came before and
+// dropped it from what the model sees from then on.
+export function compacted(db, id) {
+  if (!hasTable(db, "session_message")) return false
+  return Boolean(db.prepare("SELECT 1 FROM session_message WHERE session_id = ? AND type = 'compaction' LIMIT 1").get(id))
+}
+
 /**
  * One session as plain labelled text: what the user said, what the agent said,
  * and each tool call with its result. Reasoning is left out. Memory tool calls
@@ -221,12 +283,12 @@ const clip = (s, n) => {
 export function renderTranscript(db, id, { maxBytes = 60_000 } = {}) {
   const info = sessionInfo(db, id)
   if (!info || !hasTable(db, "session_message")) return null
-  const rows = db.prepare("SELECT type, data FROM session_message WHERE session_id = ? ORDER BY seq").all(id)
+  const rows = messagesOf(db, id)
 
   const render = (toolChars, userChars = 6000) => {
     const blocks = []
     for (const row of rows) {
-      const data = json(row.data) ?? {}
+      const data = row.data
       if (row.type === "user") blocks.push({ keep: true, user: true, text: `USER:\n${clip(userText(data), userChars)}` })
       else if (row.type === "compaction" && data.summary)
         blocks.push({ keep: true, text: `COMPACTION SUMMARY:\n${clip(data.summary, 4000)}` })

@@ -29,6 +29,7 @@ import {
   withEffort,
 } from "../src/dream.js"
 import {
+  compacted,
   firstUserText,
   hasSessions,
   knownDirectories,
@@ -38,17 +39,22 @@ import {
   recentSessions,
   renderTranscript,
   sessionInfo,
+  toolCalls,
+  topicInjections,
 } from "../src/transcripts.js"
 
 const T0 = Date.parse("2026-11-01T00:00:00Z")
 
-function fixture() {
+function fixture({ parts = true } = {}) {
   const db = new Database(":memory:")
   db.exec(`CREATE TABLE session_v2 (id text primary key, title text, directory text, agent text, parent_id text,
                                     time_created integer, time_updated integer);
            CREATE TABLE session_message (id text primary key, session_id text, type text, seq integer,
                                          time_created integer, data text);
            CREATE TABLE session (id text primary key, title text, directory text, parent_id text, time_created integer);`)
+  if (parts)
+    db.exec(`CREATE TABLE session_part (message_id text, session_id text, ordinal integer, type text, call_id text,
+                                        time_created integer, time_updated integer, data text)`)
   const session = (id, extra = {}) =>
     db
       .prepare("INSERT INTO session_v2 VALUES (?, ?, ?, ?, ?, ?, ?)")
@@ -74,6 +80,24 @@ function fixture() {
   message("ses_child", "user", { text: "review this" })
   session("ses_dream", { agent: core.DREAM_AGENT })
   db.prepare("INSERT INTO session VALUES (?, ?, ?, ?, ?)").run("ses_v1", "An old one", "/old", null, T0 - 1000)
+  if (!parts) return db
+
+  // As opencode 2.4 and later write it: the assistant row an empty envelope,
+  // its parts rows of their own. The second message also holds a part inline,
+  // as one an older build wrote to after its parts were split.
+  session("ses_p", { title: "Rows of parts" })
+  message("ses_p", "user", { text: "remember that the forge is Forgejo 15" })
+  const part = (mid, ordinal, data) =>
+    db.prepare("INSERT INTO session_part VALUES (?, ?, ?, ?, ?, ?, ?, ?)").run(mid, "ses_p", ordinal, data.type, null, T0 + 500 + ordinal, T0 + 500, JSON.stringify(data))
+  message("ses_p", "assistant", { content: [] })
+  const first = `msg_${seq - 1}`
+  part(first, 0, { type: "reasoning", text: "PART REASONING" })
+  part(first, 1, { type: "text", text: "Saving that." })
+  part(first, 2, tool("memory_append", { scope: "global", entry: "The forge runs Forgejo 15." }, "Saved to global/MEMORY.md."))
+  message("ses_p", "assistant", { content: [{ type: "text", text: "Inline, after the parts." }] })
+  const second = `msg_${seq - 1}`
+  part(second, 0, tool("read", { path: "src/a.js" }, "1: a\n\nMemory for src/** (global/forgejo.md):\n# Forgejo"))
+  message("ses_p", "compaction", { summary: "What came before, in short." })
   return db
 }
 
@@ -92,7 +116,7 @@ describe("transcripts", () => {
 
   test("lists recent sessions with their user message counts", () => {
     const list = recentSessions(fixture(), T0, { exclude: (s) => s.agent === core.DREAM_AGENT })
-    expect(list.map((s) => s.id).sort()).toEqual(["ses_a", "ses_child"])
+    expect(list.map((s) => s.id).sort()).toEqual(["ses_a", "ses_child", "ses_p"])
     expect(list.find((s) => s.id === "ses_a").users).toBe(1)
   })
 
@@ -115,9 +139,10 @@ describe("transcripts", () => {
     expect(readableSessions(legacy, ["ses_v1"]).size).toBe(0)
   })
 
-  test("collects memory tool calls with the session's directory", () => {
+  test("collects memory tool calls with the session's directory, inline and in rows of parts, oldest first", () => {
     const calls = memoryCalls(fixture(), T0)
-    expect(calls.map((c) => c.name).sort()).toEqual(["memory_append", "memory_read"])
+    expect(calls.map((c) => `${c.session} ${c.name}`)).toEqual(["ses_a memory_append", "ses_a memory_read", "ses_p memory_append"])
+    expect(calls.find((c) => c.session === "ses_p")).toMatchObject({ directory: "/repo", input: { entry: "The forge runs Forgejo 15." }, ok: true })
     expect(calls.find((c) => c.name === "memory_append")).toMatchObject({
       session: "ses_a",
       directory: "/repo",
@@ -135,6 +160,36 @@ describe("transcripts", () => {
     expect(text).toContain('TOOL memory_append {"scope":"project","entry":"Uses pnpm, not npm."}\n→ Saved to project/MEMORY.md.')
     expect(text).not.toContain("SECRET REASONING")
     expect(text).not.toContain("Instructions from AGENTS.md")
+  })
+
+  test("renders an assistant message from its rows of parts, then what it holds inline", () => {
+    const { text } = renderTranscript(fixture(), "ses_p")
+    const order = ["USER:\nremember that the forge is Forgejo 15", "AGENT:\nSaving that.", "TOOL memory_append", "TOOL read", "AGENT:\nInline, after the parts.", "COMPACTION SUMMARY:"]
+    const at = order.map((s) => text.indexOf(s))
+    expect(at.every((i) => i >= 0)).toBe(true)
+    expect(at).toEqual([...at].sort((a, b) => a - b))
+    expect(text).not.toContain("PART REASONING")
+  })
+
+  test("reads back a session's tool calls and whether it was compacted", () => {
+    const db = fixture()
+    expect(toolCalls(db, "ses_p").map((c) => c.name)).toEqual(["memory_append", "read"])
+    expect(toolCalls(db, "ses_p")[1]).toMatchObject({ input: { path: "src/a.js" }, ok: true })
+    expect(toolCalls(db, "ses_a").map((c) => c.name)).toEqual(["shell", "memory_append", "memory_read"])
+    expect(compacted(db, "ses_p")).toBe(true)
+    expect(compacted(db, "ses_a")).toBe(false)
+  })
+
+  test("counts topics loaded into read results, in rows of parts too", () => {
+    expect(topicInjections(fixture(), T0).get("global/forgejo.md")).toBe(1)
+  })
+
+  test("reads a database from before rows of parts", () => {
+    const db = fixture({ parts: false })
+    expect(memoryCalls(db, T0).map((c) => c.name)).toEqual(["memory_append", "memory_read"])
+    expect(renderTranscript(db, "ses_a").text).toContain("TOOL memory_append")
+    expect(toolCalls(db, "ses_a")).toHaveLength(3)
+    expect(topicInjections(db, T0).size).toBe(0)
   })
 
   test("fits a long session into its budget, keeping what the user said and memory calls", () => {
