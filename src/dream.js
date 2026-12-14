@@ -32,6 +32,7 @@
 // commit, which `git revert` undoes. A merge that conflicts with what live
 // sessions wrote meanwhile is left on its branch, unmerged.
 import { spawn, spawnSync } from "node:child_process"
+import { randomBytes } from "node:crypto"
 import dns from "node:dns/promises"
 import fs from "node:fs/promises"
 import net from "node:net"
@@ -643,18 +644,18 @@ export function readWhole(calls, runDir, before) {
 // Runs one turn of the dream agent and reports what it did as it goes. Resolves
 // with the session id and what the run cost. Without `session` it starts one.
 /**
- * @param {{ opencode: string, cwd: string, prompt: string, model?: string, standalone?: boolean, allowFree?: boolean,
+ * @param {{ opencode: string, cwd: string, prompt: string, model?: string, server?: Server | null, allowFree?: boolean,
  *           session?: string, title?: string, log: (line: string) => void }} input
  * @returns {Promise<{ sessionID: string | null, cost: number, text: string, errors: string[], code: number | null }>}
  */
-function runAgent({ opencode, cwd, prompt, model, standalone, allowFree, session, title, log }) {
+function runAgent({ opencode, cwd, prompt, model, server = null, allowFree, session, title, log }) {
   const args = ["run", "--agent", core.DREAM_AGENT, "--auto", "--format", "json"]
   if (session) args.push("--session", session)
   else args.push("--archived", "--title", title)
   if (model) args.push("--model", model)
-  if (standalone) args.push("--standalone")
+  args.push(...reach(server))
   return new Promise((resolve) => {
-    const child = spawn(opencode, args, { cwd, env: opencodeEnv(cwd, allowFree), stdio: ["pipe", "pipe", "pipe"] })
+    const child = spawn(opencode, args, { cwd, env: opencodeEnv(cwd, allowFree, server), stdio: ["pipe", "pipe", "pipe"] })
     let sessionID = session ?? null
     let cost = 0
     let text = ""
@@ -708,21 +709,106 @@ function runAgent({ opencode, cwd, prompt, model, standalone, allowFree, session
 // free models from the catalog and from every fallback. The background server
 // has its own environment, so it is the checks around each run that cover that
 // case. Left off when free models are allowed, or the chosen one would vanish
-// with them.
-const opencodeEnv = (cwd, allowFree = false) => ({ ...process.env, PWD: cwd, ...(allowFree ? {} : { OPENCODE_DISABLE_FREE_MODELS: "1" }) })
+// with them. OPENCODE_PASSWORD is the private server's, for the commands that
+// talk to it.
+/** @param {string} cwd @param {boolean} [allowFree] @param {Server | null} [server] */
+const opencodeEnv = (cwd, allowFree = false, server = null) => ({
+  ...process.env,
+  PWD: cwd,
+  ...(allowFree ? {} : { OPENCODE_DISABLE_FREE_MODELS: "1" }),
+  ...(server ? { OPENCODE_PASSWORD: server.password } : {}),
+})
+
+/** @typedef {{ url: string, password: string, stop: () => Promise<void> }} Server */
+
+// Where an opencode command finds the server: the background one, or the
+// dream's private one.
+/** @param {Server | null} server */
+const reach = (server) => (server ? ["--server", server.url] : [])
+
+// A private opencode server for the whole dream, started the way `opencode
+// --standalone` starts one for a single command (read at 2.5.1): `opencode serve
+// --stdio --port 0` with a password of its own, which says where it listens on
+// its first line of output and stops when its stdin closes. One server for the
+// dream rather than one per command, because a server that has just started
+// answers before its plugins have loaded: until they have, it lists no models,
+// so a command that reads the catalog and exits never sees one.
+/** @returns {Promise<Server | null>} */
+function privateServer({ opencode, cwd, allowFree }) {
+  const password = randomBytes(24).toString("base64url")
+  const child = spawn(opencode, ["serve", "--stdio", "--port", "0"], {
+    cwd,
+    env: { ...opencodeEnv(cwd, allowFree), OPENCODE_PASSWORD: password },
+    stdio: ["pipe", "pipe", "ignore"],
+  })
+  return new Promise((resolve) => {
+    let buffer = ""
+    const done = (url) => {
+      child.stdout.removeAllListeners("data")
+      // Read whatever else it writes, so it never blocks on a full pipe.
+      child.stdout.resume()
+      if (!url) child.kill()
+      resolve(
+        url
+          ? {
+              url,
+              password,
+              // Closing its stdin ends it; given three seconds, it is killed.
+              stop: () =>
+                new Promise((ended) => {
+                  if (child.exitCode !== null) return ended()
+                  const timer = setTimeout(() => child.kill(), 3000)
+                  child.once("exit", () => {
+                    clearTimeout(timer)
+                    ended()
+                  })
+                  child.stdin.end()
+                }),
+            }
+          : null,
+      )
+    }
+    child.stdout.on("data", (chunk) => {
+      buffer += chunk
+      const i = buffer.indexOf("\n")
+      if (i < 0) return
+      try {
+        done(JSON.parse(buffer.slice(0, i)).url || null)
+      } catch {
+        done(null)
+      }
+    })
+    child.on("error", () => done(null))
+    child.on("exit", () => done(null))
+  })
+}
+
+// Waits until the server has loaded its plugins, which is when its catalog
+// lists models: what opencode's own commands do before they read it
+// (waitForPlugins, read at 2.5.1). A server that has just started, or has just
+// reloaded a plugin, lists none until then. False if they are not loaded in
+// `ms`.
+async function pluginsLoaded(input, ms = 20_000) {
+  for (const until = Date.now() + ms; ; await new Promise((r) => setTimeout(r, 250))) {
+    const { body } = await apiGet({ ...input, path: "/api/plugin" })
+    if (Array.isArray(body) && body.length) return true
+    if (Date.now() > until) return false
+  }
+}
 
 // A GET against the opencode server's API. Written to a file, not read from a
 // pipe: opencode truncates piped output at 128KiB, and a model catalog with
 // several providers is bigger than that. The body is never logged: a
 // provider's settings can carry its API key.
-async function apiGet({ opencode, cwd, standalone, allowFree, path: route }) {
+/** @param {{ opencode: string, cwd: string, server?: Server | null, allowFree?: boolean, path: string }} input */
+async function apiGet({ opencode, cwd, server = null, allowFree, path: route }) {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), "marginalia-api-"))
   const file = path.join(dir, "body.json")
   const fd = await fs.open(file, "w", 0o600)
   try {
-    const r = spawnSync(opencode, ["api", "get", route, ...(standalone ? ["--standalone"] : [])], {
+    const r = spawnSync(opencode, ["api", "get", route, ...reach(server)], {
       cwd,
-      env: opencodeEnv(cwd, allowFree),
+      env: opencodeEnv(cwd, allowFree, server),
       stdio: ["ignore", fd.fd, "pipe"],
       encoding: "utf8",
     })
@@ -748,8 +834,8 @@ async function modelCatalog(input) {
 // server can have loaded another version of the plugin than this command, after
 // an update say, and what contains a dream is in the plugin.
 /** @returns {{ ok: boolean, other?: boolean, why: string | null }} */
-function agentAvailable({ opencode, cwd, standalone, allowFree }) {
-  const r = sh(opencode, ["debug", "agents", ...(standalone ? ["--standalone"] : [])], { cwd, env: opencodeEnv(cwd, allowFree) })
+function agentAvailable({ opencode, cwd, server, allowFree }) {
+  const r = sh(opencode, ["debug", "agents", ...reach(server)], { cwd, env: opencodeEnv(cwd, allowFree, server) })
   if (!r.ok) return { ok: false, why: r.err || "opencode debug agents failed" }
   try {
     const agent = JSON.parse(r.out.slice(r.out.indexOf("["))).find((a) => a.id === core.DREAM_AGENT)
@@ -811,6 +897,23 @@ async function indexesOf(root) {
  */
 export async function dream(options = {}) {
   const log = options.log ?? ((line) => console.log(line))
+  if (!options.standalone || options.dryRun) return dreamOn(options, null)
+  const opencode = options.opencode || process.env.MARGINALIA_OPENCODE || "opencode"
+  const server = await privateServer({ opencode, cwd: os.homedir(), allowFree: Boolean(options.allowFreeModel) })
+  if (!server) {
+    log("Could not start a private opencode server (opencode serve).")
+    return 1
+  }
+  try {
+    return await dreamOn(options, server)
+  } finally {
+    await server.stop()
+  }
+}
+
+/** @param {Parameters<typeof dream>[0]} options @param {Server | null} server */
+async function dreamOn(options, server) {
+  const log = options.log ?? ((line) => console.log(line))
   const now = options.now ?? new Date()
   const opencode = options.opencode || process.env.MARGINALIA_OPENCODE || "opencode"
   const MEM = store.memDir()
@@ -831,7 +934,11 @@ export async function dream(options = {}) {
       log("A dream needs --model provider/model. It sends your transcripts and memory to that model, so it is never left to a default.")
       return 1
     }
-    const { catalog, why } = await modelCatalog({ opencode, cwd: os.homedir(), standalone: options.standalone, allowFree })
+    if (!(await pluginsLoaded({ opencode, cwd: os.homedir(), server, allowFree }))) {
+      log("The opencode server had not loaded its plugins after 20 seconds, so the models it offers cannot be checked.")
+      return 1
+    }
+    const { catalog, why } = await modelCatalog({ opencode, cwd: os.homedir(), server, allowFree })
     if (!catalog) {
       log(`Could not read the opencode server's model catalog, so the model cannot be checked: ${why}`)
       return 1
@@ -843,10 +950,7 @@ export async function dream(options = {}) {
     context = Number(entry?.limit?.context) || 0
     let hosting = { local: false }
     if (entry) {
-      // The list, not /api/provider/:id: in opencode 2.3 only the list waits for
-      // plugins to load, so on a fresh --standalone server the single lookup
-      // misses providers that plugins add, Ollama and LM Studio among them.
-      const providers = await apiGet({ opencode, cwd: os.homedir(), standalone: options.standalone, allowFree, path: "/api/provider" })
+      const providers = await apiGet({ opencode, cwd: os.homedir(), server, allowFree, path: "/api/provider" })
       const provider = (Array.isArray(providers.body) ? providers.body : []).find((p) => p?.id === want.providerID)
       hosting = await selfHosting({ baseURL: provider?.settings?.baseURL, modelID: entry.modelID ?? entry.id })
     }
@@ -1254,7 +1358,7 @@ export async function dream(options = {}) {
     let agentOk = false
     const ready = async (run) => {
       if (agentOk) return true
-      const available = agentAvailable({ opencode, cwd: run.runDir, standalone: options.standalone, allowFree })
+      const available = agentAvailable({ opencode, cwd: run.runDir, server, allowFree })
       if (!available.ok) {
         await run.discard()
         log(
@@ -1305,7 +1409,7 @@ export async function dream(options = {}) {
     /** @returns {Promise<{ compacted: boolean, sessionID: string, costLine: string, report: string, effortNote: string, changed: string[] } | null>} */
     const work = async (run, { prompt, title, verb, check, lost }) => {
       const kept = `Its workspace is kept: ${run.runDir} (branch ${run.branch}).`
-      const call = (input) => runAgent({ opencode, cwd: run.runDir, model, standalone: options.standalone, allowFree, log, ...input })
+      const call = (input) => runAgent({ opencode, cwd: run.runDir, model, server, allowFree, log, ...input })
       log(`${verb}${model ? ` with ${model}` : ""}…`)
       let r = await call({ prompt, title })
       let cost = r.cost

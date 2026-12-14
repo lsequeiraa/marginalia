@@ -858,7 +858,7 @@ describe("marginalia dream refuses before reading anything", () => {
   // the dream going further than it should.
   fs.writeFileSync(
     fake,
-    `#!/bin/sh\necho "$* FREE=$OPENCODE_DISABLE_FREE_MODELS" >> ${calls}\nif [ "$1 $2 $3" = "api get /api/model" ]; then cat ${path.join(root, "catalog.json")}; exit 0; fi\nexit 9\n`,
+    `#!/bin/sh\necho "$* FREE=$OPENCODE_DISABLE_FREE_MODELS" >> ${calls}\nif [ "$1 $2 $3" = "api get /api/plugin" ]; then echo '[{"id":"opencode"}]'; exit 0; fi\nif [ "$1 $2 $3" = "api get /api/model" ]; then cat ${path.join(root, "catalog.json")}; exit 0; fi\nexit 9\n`,
     { mode: 0o755 },
   )
   const run = (...args) => {
@@ -892,7 +892,7 @@ describe("marginalia dream refuses before reading anything", () => {
     expect(r.out).toContain("may keep them and train on them")
     // Past the model check: it got as far as the (missing) session database.
     expect(r.out).toContain("Cannot open the opencode database")
-    expect(fs.readFileSync(calls, "utf8").trim().split("\n")).toEqual(["api get /api/model FREE=", "api get /api/provider FREE="])
+    expect(fs.readFileSync(calls, "utf8").trim().split("\n")).toEqual(["api get /api/plugin FREE=", "api get /api/model FREE=", "api get /api/provider FREE="])
   })
   test("an effort level the model lacks, or two that disagree, stop it before anything is read", () => {
     const bad = run("--model", "anthropic/claude-opus-5-5", "--effort", "extreme")
@@ -913,7 +913,7 @@ describe("marginalia dream refuses before reading anything", () => {
   test("asks opencode with free models disabled, and asks nothing else", () => {
     fs.rmSync(calls, { force: true })
     run("--model", "opencode/big-pickle")
-    expect(fs.readFileSync(calls, "utf8").trim().split("\n")).toEqual(["api get /api/model FREE=1", "api get /api/provider FREE=1"])
+    expect(fs.readFileSync(calls, "utf8").trim().split("\n")).toEqual(["api get /api/plugin FREE=1", "api get /api/model FREE=1", "api get /api/provider FREE=1"])
   })
 })
 
@@ -986,7 +986,7 @@ describe("marginalia dream with a self-hosted model", () => {
   const fake = path.join(root, "opencode")
   fs.writeFileSync(
     fake,
-    `#!/bin/sh\ncase "$1 $2 $3" in\n  "api get /api/model") cat ${root}/model.json ;;\n  "api get /api/provider") cat ${root}/provider.json ;;\n  *) exit 9 ;;\nesac\n`,
+    `#!/bin/sh\ncase "$1 $2 $3" in\n  "api get /api/plugin") echo '[{"id":"opencode"}]' ;;\n  "api get /api/model") cat ${root}/model.json ;;\n  "api get /api/provider") cat ${root}/provider.json ;;\n  *) exit 9 ;;\nesac\n`,
     { mode: 0o755 },
   )
   // Async, so the stand-in Ollama in this process can answer while it runs.
@@ -1044,7 +1044,25 @@ const argv = process.argv.slice(2)
 const [a, , c] = argv
 const say = (v) => console.log(JSON.stringify(v))
 const AGENT = ${JSON.stringify(core.DREAM_AGENT)}
-if (a === "api" && c === "/api/model") say([{ ...${JSON.stringify(CATALOG[0])}, limit: { context: Number(process.env.FAKE_CONTEXT ?? 1000000) } }])
+const at = argv.indexOf("--server")
+if (process.env.FAKE_CALLS) fs.appendFileSync(process.env.FAKE_CALLS, argv.slice(0, 2).join(" ") + " " + (at >= 0 ? argv[at + 1] + " " + (process.env.OPENCODE_PASSWORD ?? "no password") : "background") + "\n")
+// A server that has just started lists no plugins for its first few asks.
+const asked = () => {
+  const f = process.env.FAKE_LOG + ".plugins"
+  const n = fs.existsSync(f) ? Number(fs.readFileSync(f, "utf8")) + 1 : 1
+  fs.writeFileSync(f, String(n))
+  return n
+}
+if (a === "serve") {
+  console.log(JSON.stringify({ url: "http://127.0.0.1:4999" }))
+  process.stdin.resume()
+  process.stdin.on("end", () => {
+    fs.appendFileSync(process.env.FAKE_CALLS, "server stopped\n")
+    process.exit(0)
+  })
+}
+else if (a === "api" && c === "/api/plugin") say(asked() > Number(process.env.FAKE_PLUGINS_AFTER ?? 0) ? [{ id: "opencode" }] : [])
+else if (a === "api" && c === "/api/model") say([{ ...${JSON.stringify(CATALOG[0])}, limit: { context: Number(process.env.FAKE_CONTEXT ?? 1000000) } }])
 else if (a === "api") say([])
 else if (a === "debug") say([{ id: AGENT, description: process.env.FAKE_OLD_SERVER ? "Reviews memory." : ${JSON.stringify(core.DREAM_DESCRIPTION)} }])
 else if (a === "run") run()
@@ -1487,6 +1505,32 @@ function run() {
     expect(reads(t.runs()).map((x) => x.sessions)).toEqual(ALL.map((id) => [id]))
     // A dry run looks no model up, so it plans with the fixed size: one batch here.
     expect(setup({ env: { FAKE_CONTEXT: "600" } }).run("--dry-run").out).toContain("  batches      1 model run")
+  }, 120_000)
+
+  test("waits for the server to load its plugins before it reads the models it offers", () => {
+    const calls = path.join(root, "calls-wait.log")
+    const t = setup({ env: { FAKE_PLUGINS_AFTER: "3", FAKE_CALLS: calls } })
+    const real = t.run(...MODEL, "--yes")
+    expect(real.code).toBe(0)
+    expect(fs.readFileSync(calls, "utf8").split("\n").filter((l) => l.startsWith("api get")).length).toBeGreaterThanOrEqual(4)
+  }, 60_000)
+
+  test("with --standalone, starts one private server for the whole dream, reaches it with its password, and stops it", () => {
+    const calls = path.join(root, "calls-standalone.log")
+    const t = setup({ env: { FAKE_CALLS: calls } })
+    const r = t.run(...MODEL, "--max-kb", "1", "--standalone", "--yes")
+    expect(r.code).toBe(0)
+    expect(r.out).toContain("Applied as")
+    const lines = fs.readFileSync(calls, "utf8").trim().split("\n")
+    expect(lines.filter((l) => l.startsWith("serve "))).toHaveLength(1)
+    expect(lines.at(-1)).toBe("server stopped")
+    const used = lines.filter((l) => !l.startsWith("serve ") && l !== "server stopped")
+    expect(used.length).toBeGreaterThan(5)
+    const password = used[0].split(" ").at(-1)
+    expect(password).toMatch(/^[\w-]{20,}$/)
+    for (const l of used) expect(l).toEndWith(`http://127.0.0.1:4999 ${password}`)
+    expect(used.some((l) => l.startsWith("run "))).toBe(true)
+    expect(used.some((l) => l.startsWith("debug agents"))).toBe(true)
   }, 120_000)
 
   test("refuses a server that is running another version of the plugin", () => {
