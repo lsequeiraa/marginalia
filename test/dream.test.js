@@ -74,6 +74,7 @@ function fixture({ parts = true } = {}) {
       tool("shell", { command: "pnpm i" }, "done\n".repeat(400)),
       tool("memory_append", { scope: "project", entry: "Uses pnpm, not npm." }, "Saved to project/MEMORY.md."),
       tool("memory_read", { scope: "global", file: "forgejo.md" }, "# Forgejo"),
+      tool("shell", { command: "head -c 40 report.xlsx" }, "PK\u0003\u0004\u0014\u0000\u0006\u0000[Content_Types].xml\u0000\u0000\u0000"),
     ],
   })
   message("ses_a", "synthetic", { text: "Instructions from AGENTS.md", metadata: { instruction: { paths: ["/x"] } } })
@@ -163,6 +164,12 @@ describe("transcripts", () => {
     expect(text).not.toContain("Instructions from AGENTS.md")
   })
 
+  test("turns the binary a command printed into a marker, so the read tool does not refuse the transcript", () => {
+    const { text } = renderTranscript(fixture(), "ses_a")
+    expect(text).toContain("→ PK\uFFFD[Content_Types].xml\uFFFD")
+    expect(text).not.toMatch(/[\x00-\x08\x0b\x0c\x0e-\x1f]/)
+  })
+
   test("renders an assistant message from its rows of parts, then what it holds inline", () => {
     const { text } = renderTranscript(fixture(), "ses_p")
     const order = ["USER:\nremember that the forge is Forgejo 15", "AGENT:\nSaving that.", "TOOL memory_append", "TOOL read", "AGENT:\nInline, after the parts.", "COMPACTION SUMMARY:"]
@@ -176,7 +183,7 @@ describe("transcripts", () => {
     const db = fixture()
     expect(toolCalls(db, "ses_p").map((c) => c.name)).toEqual(["memory_append", "read"])
     expect(toolCalls(db, "ses_p")[1]).toMatchObject({ input: { path: "src/a.js" }, ok: true })
-    expect(toolCalls(db, "ses_a").map((c) => c.name)).toEqual(["shell", "memory_append", "memory_read"])
+    expect(toolCalls(db, "ses_a").map((c) => c.name)).toEqual(["shell", "memory_append", "memory_read", "shell"])
     expect(compacted(db, "ses_p")).toBe(true)
     expect(compacted(db, "ses_a")).toBe(false)
   })
@@ -189,7 +196,7 @@ describe("transcripts", () => {
     const db = fixture({ parts: false })
     expect(memoryCalls(db, T0).map((c) => c.name)).toEqual(["memory_append", "memory_read"])
     expect(renderTranscript(db, "ses_a").text).toContain("TOOL memory_append")
-    expect(toolCalls(db, "ses_a")).toHaveLength(3)
+    expect(toolCalls(db, "ses_a")).toHaveLength(4)
     expect(topicInjections(db, T0).size).toBe(0)
   })
 

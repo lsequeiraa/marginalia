@@ -224,6 +224,12 @@ function contentText(content) {
     .join("\n")
 }
 
+// Control characters, which tool output carries when a command printed binary
+// (the start of a downloaded spreadsheet, say): each run of them becomes one
+// U+FFFD. opencode's read tool refuses a whole file with a NUL byte in it as
+// binary (read-filesystem.ts, 2.5.1), so one such transcript was never read.
+const plain = (s) => s.replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]+/g, "\uFFFD")
+
 const clip = (s, n) => {
   const t = String(s ?? "")
   return t.length > n ? `${t.slice(0, n)}… [${t.length - n} more chars]` : t
@@ -310,10 +316,10 @@ export function renderTranscript(db, id, { maxBytes = 60_000 } = {}) {
         }
       }
     }
-    return blocks
+    return blocks.map((b) => ({ ...b, text: plain(b.text) }))
   }
 
-  const head = `SESSION ${info.id}  "${info.title}"\ndirectory: ${info.directory}\nstarted: ${new Date(info.created).toISOString()}${info.agent ? `\nagent: ${info.agent}` : ""}\n`
+  const head = plain(`SESSION ${info.id}  "${info.title}"\ndirectory: ${info.directory}\nstarted: ${new Date(info.created).toISOString()}${info.agent ? `\nagent: ${info.agent}` : ""}\n`)
   const join = (blocks) => [head, ...blocks.map((b) => b.text)].join("\n\n")
   let blocks = render(1200)
   let text = join(blocks)
