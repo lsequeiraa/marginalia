@@ -1409,7 +1409,10 @@ async function dreamOn(options, server) {
     // Runs the model in a run's directory until what it did passes `check`,
     // giving it the chance to fix what fails, then reads its session back to
     // see which model answered. Null when the run cannot be used, which has
-    // been said: `lost` is what that costs. A run opencode compacted comes back
+    // been said: `lost` is what that costs. A run whose result fails its checks
+    // keeps its workspace, to see why; one that opencode could not finish (a
+    // provider's usage limit, say) has nothing in it worth keeping, and its
+    // session stays in opencode. A run opencode compacted comes back
     // with `compacted` and nothing else of it is used: past that point the
     // model worked from a summary of what it had read, not from what it read.
     /** @returns {Promise<{ compacted: boolean, sessionID: string, costLine: string, report: string, effortNote: string, changed: string[] } | null>} */
@@ -1421,9 +1424,10 @@ async function dreamOn(options, server) {
       let cost = r.cost
       const sessionID = r.sessionID
       const costLine = () => (cost ? ` · $${cost.toFixed(2)} at list price` : "")
-      const failed = (x) => {
-        log(`The dream failed: ${x.errors.join("; ")}`)
-        log(kept)
+      const failed = async (x) => {
+        await run.discard()
+        log(`opencode could not finish the run: ${x.errors.join("; ")}`)
+        log(`Nothing of it is kept, so ${lost}. Run the dream again to go on from here.`)
         return null
       }
       if (r.errors.length) return failed(r)

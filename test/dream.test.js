@@ -1087,6 +1087,12 @@ function run() {
   let summary = "Change nothing"
   const db = new Database(process.env.OPENCODE_DB)
   if (!resumed) db.prepare("INSERT INTO session_v2 VALUES (?, ?, ?, ?, ?, ?, ?, ?)").run(sessionID, "dream", process.cwd(), AGENT, null, Date.now(), Date.now(), 0.5)
+  // A provider that refuses every request: opencode gives up on the run.
+  if (mode === "limit" && kind === process.env.FAKE_LIMIT_KIND) {
+    db.close()
+    say({ type: "error", sessionID, error: { message: "Anthropic reports a transient request rate limit." } })
+    process.exit(1)
+  }
   if (mode === "retry" && !resumed) say({ type: "retry", sessionID, attempt: 1, nextRetryAt: Date.parse("2026-12-14T21:20:00"), error: { message: "This request would exceed your account's rate limit." } })
   // Too much at once: opencode summarises and goes on from the summary.
   const squeezed = mode === "compact" && kind !== "apply" && sessions.length > 1 && !resumed
@@ -1536,6 +1542,28 @@ function run() {
     for (const l of used) expect(l).toEndWith(`http://127.0.0.1:4999 ${password}`)
     expect(used.some((l) => l.startsWith("run "))).toBe(true)
     expect(used.some((l) => l.startsWith("debug agents"))).toBe(true)
+  }, 120_000)
+
+  test("a batch opencode could not finish leaves nothing behind, and the next dream goes on from it", () => {
+    const t = setup()
+    t.run(...MODEL, "--max-kb", "1", "--max-batches", "1", "--yes")
+    const kept = t.findings()
+    const state = t.state()
+    const r = t.runWith({ FAKE_MODE: "limit", FAKE_LIMIT_KIND: "collect" }, ...MODEL, "--max-kb", "1", "--yes")
+    expect(r.code).toBe(1)
+    expect(r.out).toContain("opencode could not finish the run: Anthropic reports a transient request rate limit.")
+    expect(r.out).toContain("Nothing of it is kept, so its findings were not kept, and these sessions do not count as read. Run the dream again to go on from here.")
+    expect(t.findings()).toEqual(kept)
+    expect(t.state()).toEqual(state)
+    expect(fs.readdirSync(path.join(t.dream, "runs"))).toEqual([])
+    expect(spawnSync("git", ["-C", t.mem, "branch", "--list", "dream/*"], { encoding: "utf8" }).stdout).toBe("")
+    // The refused run is in the stand-in's log; what counts is the batches that finished.
+    const refused = t.runs().length - 1
+    const on = t.run(...MODEL, "--max-kb", "1", "--yes")
+    expect(on.code).toBe(0)
+    expect(on.out).toContain("Applied as")
+    const done = t.runs().filter((_, i) => i !== refused)
+    expect(reads(done).flatMap((x) => x.sessions)).toEqual(ALL)
   }, 120_000)
 
   test("says when opencode is waiting to retry a step the provider refused", () => {
