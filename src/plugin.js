@@ -134,7 +134,6 @@ export const Marginalia = async (ctx) => {
 
   const invalidate = () => {
     topicCache = { at: 0, value: null }
-    blocks.clear()
   }
 
   // ------------------------------------------------------------ tracked files
@@ -165,6 +164,12 @@ export const Marginalia = async (ctx) => {
 
   // -------------------------------------------------------------- block render
 
+  // A session's block is rendered once and kept until the session is compacted,
+  // not redone after a memory write. It sits in the system prompt, ahead of the
+  // whole conversation, so a block that changed would make the provider cache
+  // the conversation again on every write, and the agent would take what it had
+  // just written for memory it started with. A write's result tells the agent
+  // what it wrote; the next session's block shows it.
   const blocks = new Map()
 
   async function render() {
@@ -179,7 +184,13 @@ export const Marginalia = async (ctx) => {
   }
 
   async function block(sessionID) {
-    if (blocks.has(sessionID)) return blocks.get(sessionID)
+    // Least recently used goes first, so a session still at work keeps its block.
+    if (blocks.has(sessionID)) {
+      const text = blocks.get(sessionID)
+      blocks.delete(sessionID)
+      blocks.set(sessionID, text)
+      return text
+    }
     const { text } = await render()
     if (blocks.size >= MAX_CACHED_SESSIONS) blocks.delete(blocks.keys().next().value)
     blocks.set(sessionID, text)

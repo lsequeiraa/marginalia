@@ -452,15 +452,37 @@ describe("system prompt injection", () => {
     expect(text.indexOf("Prefers surgical diffs")).toBeLessThan(text.indexOf("## Across projects"))
   })
 
-  test("caches per session but a write invalidates it", async () => {
-    const first = { system: ["BASE"] }
-    await hooks["experimental.chat.system.transform"]({ sessionID: "ses_c", model: {} }, first)
-    expect(first.system[1].text).toContain("no memory recorded yet")
+  const blockOf = async (sessionID) => {
+    const out = { system: ["BASE"] }
+    await hooks["experimental.chat.system.transform"]({ sessionID, model: {} }, out)
+    return out.system[1].text
+  }
+
+  // The block is in the system prompt, ahead of the conversation: a change
+  // mid-session makes the provider cache the whole conversation again.
+  test("keeps a session's block through memory writes, until it is compacted", async () => {
+    const first = await blockOf("ses_c")
+    expect(first).toContain("no memory recorded yet")
 
     await call("memory_append", { scope: "project", entry: "A brand new fact." })
-    const second = { system: ["BASE"] }
-    await hooks["experimental.chat.system.transform"]({ sessionID: "ses_c", model: {} }, second)
-    expect(second.system[1].text).toContain("A brand new fact.")
+    await call("memory_write", { scope: "project", file: "t.md", content: "x", description: "A new topic" })
+    await call("memory_edit", { scope: "project", old: "A brand new fact.", new: "An edited fact." })
+    expect(await blockOf("ses_c")).toBe(first)
+    expect(await blockOf("ses_other")).toContain("An edited fact.")
+
+    await hooks.event({ event: { type: "session.compaction.ended", data: { sessionID: "ses_c" } } })
+    const after = await blockOf("ses_c")
+    expect(after).toContain("An edited fact.")
+    expect(after).toContain("A new topic")
+  })
+
+  test("a session at work keeps its block while many others come and go", async () => {
+    const first = await blockOf("ses_busy")
+    await call("memory_append", { scope: "project", entry: "A fact written later." })
+    for (let i = 0; i < 100; i++) {
+      await blockOf(`ses_passing_${i}`)
+      expect(await blockOf("ses_busy")).toBe(first)
+    }
   })
 
   test("a large topic listing leaves room for the entries", async () => {
