@@ -91,16 +91,7 @@ export const Marginalia = async (ctx) => {
     return f
   }
 
-  // Mirrors the load limit so what the agent sees is what would actually load.
-  function loadIndex(content) {
-    if (!content) return ""
-    const clipped = content.split("\n").slice(0, core.LIMITS.indexLines).join("\n")
-    return Buffer.byteLength(clipped, "utf8") > core.LIMITS.indexBytes
-      ? Buffer.from(clipped, "utf8").subarray(0, core.LIMITS.indexBytes).toString("utf8")
-      : clipped
-  }
-
-  const indexEntries = async (scope) => core.entriesOf(core.parseMemoryFile(loadIndex(await read(fileIn(scope, "MEMORY.md")))))
+  const indexEntries = async (scope) => core.entriesOf(core.parseMemoryFile((await read(fileIn(scope, "MEMORY.md"))) ?? ""))
 
   // ------------------------------------------------------------------- topics
 
@@ -199,10 +190,11 @@ export const Marginalia = async (ctx) => {
 
   const sectionLabel = (scope) => ({ user: "profile", global: "cross-project", project: projectName })[scopeOf(scope)]
 
-  // What the next session start will actually show of the index just written.
-  async function visibility(scope) {
+  // Whether the next session start will show the entries just written, which
+  // are at `positions` in the index (1 is the first).
+  async function visibility(scope, positions) {
     const rendered = await render()
-    return core.visibilityNote(rendered.sections[scopeOf(scope)], sectionLabel(scope))
+    return core.visibilityNote(rendered.sections[scopeOf(scope)], sectionLabel(scope), positions)
   }
 
   // ----------------------------------------------------------------------- git
@@ -376,8 +368,7 @@ export const Marginalia = async (ctx) => {
   /**
    * Optional fields rather than a discriminated union: narrowing on `ok` needs
    * strictNullChecks, which this project does not enable (see tsconfig.json).
-   * @typedef {{ ok: boolean, rule?: string, message?: string, conflicts?: any[],
-   *             limits?: ReturnType<typeof core.checkIndexLimits>, visibility?: string | null }} AppendResult
+   * @typedef {{ ok: boolean, rule?: string, message?: string, conflicts?: any[], visibility?: string | null }} AppendResult
    */
 
   /** @returns {Promise<AppendResult>} */
@@ -391,7 +382,7 @@ export const Marginalia = async (ctx) => {
     const conflicts = core.similarEntries(text, core.entriesOf(nodes))
 
     // Drop trailing blank lines first, otherwise every append leaves one behind
-    // and the index burns twice the lines it needs against the load limit.
+    // and the index fills with blank lines.
     while (nodes.length && nodes.at(-1).type === "raw" && !nodes.at(-1).line.trim()) nodes.pop()
     nodes.push({ type: "entry", text: text.trim(), negative: Boolean(negative), date: today(), session: sessionID || null, agent: agent || null })
     const next = core.serializeMemoryFile(nodes)
@@ -399,7 +390,8 @@ export const Marginalia = async (ctx) => {
     invalidate()
 
     scheduleCommit(`${scopeOf(scope)}/MEMORY.md`)
-    return { ok: true, conflicts, limits: core.checkIndexLimits(next), visibility: await visibility(scope) }
+    // The new entry is the last one.
+    return { ok: true, conflicts, visibility: await visibility(scope, [core.entriesOf(nodes).length]) }
   }
 
   function appendResult(scope, text, r) {
@@ -411,10 +403,8 @@ export const Marginalia = async (ctx) => {
         ...r.conflicts.map((c) => `  - ${c.negative ? "✗ " : ""}${c.text}${c.date ? ` [${c.date}]` : ""}`),
       )
     }
-    // Only the hard limit. The approaching-the-limit warning measured a 25KB
-    // file against a block that shows far less of it, which is how indexes grew
-    // that no session ever saw; what is actually shown is the visibility note.
-    if (r.limits.over) parts.push(`\n${r.limits.message}`)
+    // Whether the entry will be seen, not how large the file is: session start
+    // shows far less of an index than any size limit allows.
     if (r.visibility) parts.push(`\n${r.visibility}`)
     return parts.join("\n")
   }
@@ -759,13 +749,12 @@ export const Marginalia = async (ctx) => {
         await writeAtomic(target, next)
         invalidate()
         scheduleCommit(`${scopeOf(args.scope)}/${file}`)
-        // `+` binds tighter than `??`, so the old form was ("  " + message) ?? ""
-        // — the fallback was dead and a null message rendered as the string "null".
         const notes = []
         if (file === "MEMORY.md") {
-          const limits = core.checkIndexLimits(next)
-          if (limits.over) notes.push(limits.message)
-          const note = await visibility(args.scope)
+          // The entries this edit wrote: those whose text the index did not hold before.
+          const had = new Set(core.entriesOf(core.parseMemoryFile(content)).map((e) => e.text))
+          const positions = core.entriesOf(core.parseMemoryFile(next)).flatMap((e, i) => (had.has(e.text) ? [] : [i + 1]))
+          const note = await visibility(args.scope, positions)
           if (note) notes.push(note)
         }
         return { content: [`Updated ${scopeOf(args.scope)}/${file}.`, ...notes].join(" ") }

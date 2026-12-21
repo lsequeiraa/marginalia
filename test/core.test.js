@@ -273,7 +273,14 @@ describe("index limits", () => {
   test("flags a file over the line limit", () => {
     const r = checkIndexLimits("- x\n".repeat(LIMITS.indexLines + 10))
     expect(r.over).toBe(true)
-    expect(r.message).toContain("will NOT load")
+    expect(r.message).toContain("limit for an index")
+    expect(r.message).toContain("topic files")
+  })
+  test("counts lines as wc -l does, with or without the final newline", () => {
+    expect(checkIndexLimits("# Memory\n- a\n- b\n").lines).toBe(3)
+    expect(checkIndexLimits("# Memory\n- a\n- b").lines).toBe(3)
+    expect(checkIndexLimits("").lines).toBe(0)
+    expect(checkIndexLimits("- x\n".repeat(LIMITS.indexLines)).over).toBe(false)
   })
   test("warns when approaching the limit", () => {
     const r = checkIndexLimits("- x\n".repeat(Math.floor(LIMITS.indexLines * 0.9)))
@@ -621,11 +628,17 @@ describe("visibilityNote", () => {
     expect(visibilityNote({ shown: 3, total: 3 }, "profile")).toBeNull()
     expect(visibilityNote(undefined, "profile")).toBeNull()
   })
-  test("says how much is shown, and that a new entry goes first", () => {
-    const note = visibilityNote({ shown: 20, total: 103 }, "cross-project")
-    expect(note).toContain("shows 20 of 103 cross-project entries")
-    expect(note).toContain("memory_search")
-    expect(note).toContain("first to go")
+  test("stays silent when the entries written are shown", () => {
+    expect(visibilityNote({ shown: 20, total: 103 }, "cross-project", [4, 20])).toBeNull()
+    expect(visibilityNote({ shown: 20, total: 103 }, "cross-project")).toBeNull()
+  })
+  test("says where an entry below the cut is", () => {
+    const note = visibilityNote({ shown: 20, total: 103 }, "cross-project", [3, 103])
+    expect(note).toBe(
+      "Session start shows the first 20 of 103 cross-project entries; this one is #103, found only by memory_search. " +
+        "If every session needs it, move it up with memory_edit.",
+    )
+    expect(visibilityNote({ shown: 20, total: 103 }, "profile", [21, 22])).toContain("these are #21, #22, found only by memory_search")
   })
 })
 

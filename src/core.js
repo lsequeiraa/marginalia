@@ -4,8 +4,8 @@ import { createHash } from "node:crypto"
 import path from "node:path"
 
 export const LIMITS = {
-  indexLines: 200, // MEMORY.md lines loaded at session start
-  indexBytes: 25_000, // MEMORY.md bytes loaded at session start
+  indexLines: 200, // most lines a dream may leave in a MEMORY.md
+  indexBytes: 25_000, // most bytes a dream may leave in a MEMORY.md
   blockBytes: 16_384, // hard cap on the injected <memory> block
   entryChars: 200, // max length of a single index entry
   pathScopedBytes: 2_048, // max bytes appended to a read-tool result
@@ -324,20 +324,27 @@ export function relevantTopics(topics, files, { root, home } = {}) {
 
 export const estimateTokens = (text) => Math.ceil(Buffer.byteLength(text, "utf8") / 4)
 
+// How large an index has grown. Session start shows far less of one than this
+// allows (see visibilityNote), so it is a bound a dream keeps each index
+// within, not what loads.
 export function checkIndexLimits(content) {
-  const lines = String(content).split("\n").length
-  const bytes = Buffer.byteLength(content, "utf8")
+  const text = String(content)
+  // Counted as `wc -l` counts them: the final newline ends a line, not starts one.
+  const lines = text ? text.split("\n").length - (text.endsWith("\n") ? 1 : 0) : 0
+  const bytes = Buffer.byteLength(text, "utf8")
   const over = lines > LIMITS.indexLines || bytes > LIMITS.indexBytes
   const near = !over && (lines > LIMITS.indexLines * 0.8 || bytes > LIMITS.indexBytes * 0.8)
+  const size = `MEMORY.md is ${lines} lines / ${bytes} bytes`
+  const limit = `the ${LIMITS.indexLines} line / ${LIMITS.indexBytes} byte limit for an index`
   return {
     lines,
     bytes,
     over,
     near,
     message: over
-      ? `MEMORY.md is ${lines} lines / ${bytes} bytes, over the ${LIMITS.indexLines} line / ${LIMITS.indexBytes} byte load limit. Everything past the limit will NOT load next session. Rewrite the index: one line per fact, merge or drop stale entries, move detail into topic files.`
+      ? `${size}, over ${limit}. Merge or drop stale entries and move detail into topic files.`
       : near
-        ? `MEMORY.md is ${lines} lines / ${bytes} bytes, approaching the ${LIMITS.indexLines} line / ${LIMITS.indexBytes} byte load limit. Consider moving detail into topic files.`
+        ? `${size}, near ${limit}. Consider moving detail into topic files.`
         : null,
   }
 }
@@ -608,14 +615,19 @@ export function renderBlock({
   }
 }
 
-// What a write should be told about the section it just wrote to. Silent while
-// everything is shown; once entries are cut, says so, because the entry just
-// appended is the last one and so the first to go.
-export function visibilityNote(section, label) {
+// What a write should be told about the entries it just wrote, by their place
+// in the index (1 is the first). Silent while they are shown. For one below
+// the cut, says where it is, so an entry every session needs can be moved up;
+// the rest of a long index is a dream's to organise, not the writing agent's.
+export function visibilityNote(section, label, positions = []) {
   if (!section || section.shown >= section.total) return null
+  const hidden = positions.filter((p) => p > section.shown)
+  if (!hidden.length) return null
+  const one = hidden.length === 1
   return (
-    `Session start shows ${section.shown} of ${section.total} ${label} entries; the rest load only through memory_search or memory_read, ` +
-    `and an entry at the end (like a new one) is the first to go. Merge or drop entries, move detail into topic files, or move what matters most to the top.`
+    `Session start shows the first ${section.shown} of ${section.total} ${label} entries; ` +
+    `${one ? `this one is #${hidden[0]}` : `these are #${hidden.join(", #")}`}, found only by memory_search. ` +
+    `If every session needs ${one ? "it" : "them"}, move ${one ? "it" : "them"} up with memory_edit.`
   )
 }
 

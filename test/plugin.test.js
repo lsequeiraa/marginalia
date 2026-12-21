@@ -193,7 +193,7 @@ describe("memory_append", () => {
     expect(file).not.toContain("\n\n-") // no interior blank lines
     expect(file).toEndWith("\n") // POSIX trailing newline
     expect(file).not.toEndWith("\n\n") // but only one
-    expect(core.checkIndexLimits(file).lines).toBe(5) // heading + 3 entries + trailing newline
+    expect(core.checkIndexLimits(file).lines).toBe(4) // heading + 3 entries
   })
 
   test("marks negative entries", async () => {
@@ -251,10 +251,9 @@ describe("memory_append", () => {
     expect(out).not.toContain("Possibly related")
   })
 
-  // The warning that used to fire here measured the file against its 25KB load
-  // limit, while the block shows far less than that. What matters is whether
-  // the entry will be seen.
-  test("says when the section no longer shows every entry, and stays quiet before", async () => {
+  // What matters is whether the entry will be seen: session start shows far
+  // less of an index than its size limit allows.
+  test("says when the new entry falls below what session start shows, and stays quiet before", async () => {
     const quiet = await call("memory_append", { scope: "project", entry: "A first durable fact." })
     expect(quiet).not.toContain("Session start shows")
 
@@ -262,17 +261,19 @@ describe("memory_append", () => {
     const many = Array.from({ length: 180 }, (_, i) => fact(i)).join("\n")
     await fs.writeFile(path.join(projectDir, "MEMORY.md"), `# Memory\n${many}\n`)
     const out = await call("memory_append", { scope: "project", entry: "One more durable fact." })
-    expect(out).toMatch(/Session start shows \d+ of 181 /)
-    expect(out).toContain("first to go")
-    expect(out).not.toContain("approaching")
+    expect(out).toMatch(/Session start shows the first \d+ of 181 \S+ entries; this one is #181, found only by memory_search/)
+    expect(out).toContain("move it up with memory_edit")
   })
 
-  test("warns once the index outgrows its load limit", async () => {
-    const nodes = Array.from({ length: 205 }, (_, i) => `- Durable fact number ${i} about this repository.`).join("\n")
+  test("says nothing about the size of an index past its limit, and counts all of it", async () => {
+    const fact = (i) => `- Durable fact number ${i} about how this repository builds, tests and deploys, with the flags it needs.`
+    const nodes = Array.from({ length: 205 }, (_, i) => fact(i)).join("\n")
     await fs.mkdir(projectDir, { recursive: true })
     await fs.writeFile(path.join(projectDir, "MEMORY.md"), nodes + "\n")
+    expect(core.checkIndexLimits(nodes).over).toBe(true)
     const out = await call("memory_append", { scope: "project", entry: "One more durable fact." })
-    expect(out).toContain("will NOT load")
+    expect(out).not.toContain("bytes")
+    expect(out).toMatch(/of 206 \S+ entries; this one is #206/)
   })
 })
 
@@ -412,6 +413,18 @@ describe("memory_edit", () => {
   test("refuses a missing match", async () => {
     await call("memory_append", { scope: "project", entry: "Something real." })
     expect(await call("memory_edit", { scope: "project", old: "absent", new: "x" })).toContain("not found")
+  })
+
+  test("says when the entry it wrote is below what session start shows, and nothing when it removes one", async () => {
+    const fact = (i) => `- Durable fact number ${i} about how this repository builds, tests and deploys, with the flags it needs.`
+    await fs.mkdir(projectDir, { recursive: true })
+    await fs.writeFile(path.join(projectDir, "MEMORY.md"), `# Memory\n${Array.from({ length: 180 }, (_, i) => fact(i)).join("\n")}\n`)
+    const top = await call("memory_edit", { scope: "project", old: "number 0 about", new: "number zero about" })
+    expect(top).toBe("Updated project/MEMORY.md.")
+    const low = await call("memory_edit", { scope: "project", old: "number 150 about", new: "number 150, reworded, about" })
+    expect(low).toContain("this one is #151, found only by memory_search")
+    const gone = await call("memory_edit", { scope: "project", old: `${fact(160)}\n`, new: "" })
+    expect(gone).toBe("Updated project/MEMORY.md.")
   })
 })
 
@@ -895,7 +908,7 @@ describe("the memory window's calls", () => {
     expect(new Set(out.rows.map((r) => r.key)).size).toBe(out.rows.length)
   })
 
-  test("overview shows entries past the index's load limit, as the TUI does", async () => {
+  test("overview shows every entry of an index past its size limit, as the TUI does", async () => {
     const lines = Array.from({ length: core.LIMITS.indexLines + 10 }, (_, i) => `- Fact number ${i}. <!-- 2026-07-01 -->`)
     await fs.mkdir(projectDir, { recursive: true })
     await fs.writeFile(path.join(projectDir, "MEMORY.md"), `# Memory\n${lines.join("\n")}\n`)

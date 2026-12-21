@@ -49,7 +49,7 @@ Each section is guaranteed a share of what is left of that cap after the protoco
 
 A share is a floor, not a ceiling, so a section takes whatever the others do not need. A store holding only a profile gives the profile the whole budget.
 
-When an index outgrows its share it is cut from the bottom, and writing to it says so ("session start shows 20 of 103 entries"). The topic listing degrades the same way: topics that bear on this repository in full, the rest by name, then a count. `memory_search` finds whatever the block leaves out.
+When an index outgrows its share it is cut from the bottom, and writing an entry below the cut says so ("session start shows the first 20 of 103 entries; this one is #103"), so one every session needs can be moved up. Organising the rest is what a [dream](dreaming.md) is for. The topic listing degrades the same way: topics that bear on this repository in full, the rest by name, then a count. `memory_search` finds whatever the block leaves out.
 
 That order was learned the hard way too. The listing used to sit outside the budget, and once a store held about 25 topic files it pushed out every entry. One store showed none of its 49 profile entries for six weeks, and then told the agent no memory had been recorded.
 

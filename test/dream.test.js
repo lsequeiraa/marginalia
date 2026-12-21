@@ -585,9 +585,9 @@ describe("checkDream", () => {
     const after = new Map([["user/MEMORY.md", "# Memory\n"]])
     expect(core.checkDream(before, after).errors.at(-1)).toContain("would shrink by")
   })
-  test("holds an index to its load limit", () => {
+  test("holds an index to its size limit", () => {
     const long = `# Memory\n${Array.from({ length: 260 }, (_, i) => `- Durable fact number ${i}, padded out to a fair length so the file is large.`).join("\n")}\n`
-    expect(core.checkDream(before, change("global/MEMORY.md", long)).errors.some((e) => e.includes("load limit"))).toBe(true)
+    expect(core.checkDream(before, change("global/MEMORY.md", long)).errors.some((e) => e.includes("limit for an index"))).toBe(true)
   })
   test("rejects an unclosed frontmatter", () => {
     expect(core.checkDream(before, change("global/topic.md", "---\ndescription: d\nbody\n")).errors[0]).toContain("frontmatter")
