@@ -56,16 +56,18 @@ Older versions had two scopes, "global" and "project". There are now three: `use
 
 Note that `#user` used to be a synonym for `#global`. It is now not a prefix at all, so `#user …` saves to the current project with the text intact.
 
-## Server and terminal halves
+## Server, terminal and app
 
-The package has two halves that run in **different processes**. The memory engine is a server plugin. A `/memory` dialog for browsing the store is a CLI plugin living in the terminal client. They share no state and communicate only through the memory files on disk.
+The package has three parts that run in **different processes**. The memory engine is a server plugin. A `/memory` dialog for browsing the store is a CLI plugin living in the terminal client; it shares no state with the server and reads the memory files itself. The desktop and web app get their own `/memory` window, which the server hands to the app. The app cannot read the files, so the window asks the server plugin for everything.
 
-opencode resolves both from one package via the `exports` map, so a single install covers them:
+opencode resolves all three from one package via the `exports` map, so a single install covers them:
 
 ```jsonc
 // ~/.config/opencode/opencode.json
-{ "plugins": ["opencode-marginalia"] }   // -> ./server, and ./tui alongside it
+{ "plugins": ["opencode-marginalia"] }   // -> ./server, ./tui and ./gui-experimental
 ```
+
+The app window needs opencode 2.6.6 or later. Each browser asks once whether to enable it, listing the one thing it may do: call the server plugin (`server-rpc`). It asks again after an update, because what it trusts is the exact files.
 
 If you run the terminal client against a *remote* server, register the terminal half separately so it stays local:
 
@@ -74,6 +76,6 @@ If you run the terminal client against a *remote* server, register the terminal 
 { "plugins": ["opencode-marginalia"] }   // -> ./tui
 ```
 
-The server half works on its own. Memory itself, the tools and path-scoped loading do not depend on the terminal half.
+The server half works on its own. Memory itself, the tools and path-scoped loading do not depend on the terminal dialog or the app window.
 
 If `/memory` ever stops appearing, check the `/plugins` dialog. A plugin disabled there stays disabled regardless of config.

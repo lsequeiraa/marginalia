@@ -18,7 +18,15 @@ Point opencode at the working copy. Use the **directory**, which picks up both h
 
 A directory whose `package.json` names the package and maps `exports` resolves through those exports, exactly as a published install does, so the checkout needs no entry files of its own.
 
-Symlinking the checkout into `~/.config/opencode/plugins/` works too, and is the tidier option for local development, because CLI plugins are discovered as directories there. Do not do both, or it loads twice. Local plugins are keyed by mtime, so editing a file is enough to reload the CLI half, and the server watches every file the server half imports, so that half reloads without a restart too.
+Symlinking the checkout into `~/.config/opencode/plugins/` works too, and is the tidier option for local development, because CLI plugins are discovered as directories there. Do not do both, or it loads twice. Local plugins are keyed by mtime, so editing a file is enough to reload the CLI half, and the server watches every file the server half imports, so that half reloads without a restart too. A change under `gui/` reaches the app the next time it loads, and each browser asks again whether to trust the plugin.
+
+## The app window
+
+`gui/` is the `/memory` window of the desktop and web app: a GUI plugin in opencode's Psychoscript format, which the server hands to the app (`./gui-experimental` in `exports`, opencode 2.6.6 or later). The app cannot read files, so the window gets every row and detail from the server half through the `marginalia` RPC (`overview` and `detail` in `src/plugin.js`); the rows are built by `core.browseRows`, beside the terminal dialog's.
+
+- Keep `gui/` to what the app loads. The server sends the folder's `.js`, `.json` and a few other kinds to each browser, and the trust prompt covers them, so a stray config file there would ship and change what users are asked to trust. That is why its type-check config is `tsconfig.gui.json` at the root: `bun run typecheck` checks `gui/` against the declarations `@opencode/plugin` ships for the app's runtime.
+- `gui/model.js` holds the logic with no host services (search, selection, markdown escaping), so `bun test` covers it. `init.js` keeps the state and calls the server; `view.js` draws it.
+- To see it, run `opencode serve` with the checkout registered as above and open the web app it serves; `/memory` is in the slash list.
 
 ## Releasing
 
