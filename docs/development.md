@@ -33,7 +33,7 @@ Symlinking the checkout into `~/.config/opencode/plugins/` works too, and is the
 `.github/workflows/release.yml` publishes to npm when a `v*` tag reaches GitHub. It uses npm [trusted publishing](https://docs.npmjs.com/trusted-publishers), so there is no token to store or rotate, and the package is published with provenance.
 
 ```bash
-# after bumping "version" in package.json and committing it
+# after bumping "version" in package.json and gui/plugin.toml (a test holds them equal) and committing it
 git tag v0.1.1
 git push <github-remote> main v0.1.1
 ```

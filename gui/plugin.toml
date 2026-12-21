@@ -1,7 +1,7 @@
 #:schema ../node_modules/@opencode/plugin/gui-experimental/plugin.schema.json
 id = "marginalia"
 name = "Marginalia"
-version = "0.1.1"
+version = "0.2.0"
 contract = "1.22"
 entry = "init.js"
 description = "Browse the memory your agents keep"
