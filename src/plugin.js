@@ -339,17 +339,13 @@ export const Marginalia = async (ctx) => {
     async detail(/** @type {any} */ input) {
       switch (input.kind) {
         case "entry": {
-          let session = null
           // As in the TUI: a lost link only costs the conversation reference.
-          if (input.session) {
-            try {
-              const s = await ctx.session.get({ sessionID: input.session })
-              if (s) session = { title: s.title, created: s.time?.created, directory: s.location?.directory }
-            } catch {
-              session = null
-            }
+          try {
+            const s = await ctx.session.get({ sessionID: input.session })
+            return { session: s ? { title: s.title, directory: s.location?.directory } : null }
+          } catch {
+            return { session: null }
           }
-          return { session, note: core.provenanceNote({ session: input.session }, session) }
         }
         case "topic": {
           const topic = (await listTopics()).find((t) => t.scope === scopeOf(input.scope) && t.file === input.file)

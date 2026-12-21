@@ -878,15 +878,11 @@ describe("the memory window's calls", () => {
     expect(out.rows[0]).toMatchObject({ key: "start", kind: "help", group: "Getting started" })
   })
 
-  test("an entry's detail resolves its session, or says why it cannot", async () => {
+  test("an entry's detail resolves its session, or null once it is gone", async () => {
     expect(await detail({ kind: "entry", session: "ses_test01" })).toEqual({
-      session: { title: "Set up CI", created: 1785189721601, directory: WORK },
-      note: null,
+      session: { title: "Set up CI", directory: WORK },
     })
-    const gone = await detail({ kind: "entry", session: "ses_gone" })
-    expect(gone.session).toBe(null)
-    expect(gone.note).toContain("no longer in the database")
-    expect((await detail({ kind: "entry" })).note).toContain("No source session recorded")
+    expect(await detail({ kind: "entry", session: "ses_gone" })).toEqual({ session: null })
   })
 
   test("a topic's detail is its body, or null once the file is gone", async () => {

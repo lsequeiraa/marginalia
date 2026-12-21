@@ -1338,7 +1338,7 @@ export function formatSearch(results, query, terms = tokenize(query).length) {
 export const BROWSE_UTILITIES = [
   { kind: "help", title: "How memory works", description: "Capturing facts, and what # does" },
   { kind: "cost", title: "Context cost", description: "What this costs you every turn" },
-  { kind: "history", title: "History", description: "What has been learned, in order" },
+  { kind: "history", title: "History", description: "Recent changes, newest first" },
   { kind: "version", title: "Version", description: "Installed vs latest on npm" },
   { kind: "path", title: "Storage folder", description: "Where these files live on disk" },
 ]

@@ -36,6 +36,8 @@ module.exports = plugin.defineWindow((ctx) => {
       selected: null,
       scrollTo: undefined,
       page: "list",
+      // Narrow, the row last opened, marked on the list again after Back.
+      opened: null,
       details: {},
     }
   }
@@ -45,6 +47,8 @@ module.exports = plugin.defineWindow((ctx) => {
   async function call(method, input) {
     const res = await Server.RpcAsync(RPC, method, input, { directory: s.directory || undefined, timeout: 30 })
     if (res.ok) return { ok: true, output: (res.json && res.json.output) || {} }
+    // The server half has not loaded for this folder, or failed to.
+    if (res.json && res.json.type === "rpc.unavailable") return { ok: false, error: "Marginalia is not running on this server." }
     return { ok: false, error: (res.json && res.json.message) || res.error || `The server answered ${res.status}.` }
   }
 
@@ -59,10 +63,11 @@ module.exports = plugin.defineWindow((ctx) => {
   function loadDetail(row) {
     const state = s
     const details = state.details
-    if (details[row.key] && details[row.key].status !== "error") return
+    const input = model.detailInput(row)
+    if (!input || (details[row.key] && details[row.key].status !== "error")) return
     details[row.key] = { status: "loading" }
     task.spawn(async () => {
-      const res = await call("detail", model.detailInput(row))
+      const res = await call("detail", input)
       if (s !== state || state.details !== details) return
       details[row.key] = res.ok ? { status: "ready", data: res.output } : { status: "error", error: res.error }
       changed.Fire()
@@ -111,12 +116,19 @@ module.exports = plugin.defineWindow((ctx) => {
     select(key) {
       s.selected = key
       s.scrollTo = undefined
-      if (Layout.Narrow()) s.page = "detail"
+      if (Layout.Narrow()) {
+        s.page = "detail"
+        s.opened = key
+      }
+      // Wide, the keys stay with the search: arrows and typing go on working.
+      else if (!search.Focused()) task.defer(() => search.Focus())
       loadDetail(s.rows[key])
       changed.Fire()
     },
     back() {
       s.page = "list"
+      // The list is drawn afresh: back to the row that was open, not the top.
+      s.scrollTo = model.indexOf(s.items, s.selected)
       changed.Fire()
     },
     retryDetail(row) {
@@ -136,13 +148,21 @@ module.exports = plugin.defineWindow((ctx) => {
     // The field's Clear button takes the focus away with it as it goes.
     if (query === "" && !search.Focused()) task.defer(() => search.Focus())
     s.query = query
-    s.scrollTo = undefined
+    s.opened = null
     relist()
+    // Each query draws the list afresh: keep the selected row in sight, as
+    // after clearing a search that found it.
+    const at = model.indexOf(s.items, s.selected)
+    s.scrollTo = at >= 0 ? at : undefined
     showSelected()
     changed.Fire()
   })
 
   search.KeyPressed.Connect((key) => {
+    if (key === "Escape") {
+      search.SetText("")
+      return
+    }
     const next = model.move(s.items, s.selected, key === "ArrowUp" ? -1 : 1)
     if (next == null || next === s.selected) return
     s.selected = next
@@ -172,11 +192,12 @@ module.exports = plugin.defineWindow((ctx) => {
     size: "x-large",
     render: (v) => {
       const narrow = Layout.Narrow()
+      // Narrow, the list marks a row only while the field has the keys, which
+      // move the mark and open it with Enter, or once it has been open; a tap
+      // opens the row it lands on.
+      const marked = !narrow || s.page === "detail" || search.Focused() || s.opened === s.selected
       // The search's version moves with its focus and caret as well as its
       // text: left out, a click on the field would not focus it.
-      // Narrow, the list marks a row only while the field has the keys, which
-      // move the mark and open it with Enter; a tap opens the row it lands on.
-      const marked = !narrow || s.page === "detail" || search.Focused()
       return v.Memo("memory-window", `${changed.Version()}:${search.Version()}:${narrow}:${v.dark}`, () =>
         view.window({ ...s, narrow, selected: marked ? s.selected : null }, actions),
       )

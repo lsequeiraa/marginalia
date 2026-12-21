@@ -33,12 +33,18 @@ describe("the list", () => {
     expect(items.filter((i) => i.type === "heading").map((i) => i.title)).toEqual(["About you", "marginalia", "Topic files", "Marginalia"])
   })
 
-  test("keeps the rows holding every word of the query, in any order and case", () => {
+  test("keeps the rows with every word of the query, in any order and case", () => {
     expect(keys(model.items(rows, "SOLVER memoizing"))).toEqual(["project/1"])
     expect(keys(model.items(rows, "forgejo"))).toEqual(["topic/global/forge.md"]) // by description
     expect(keys(model.items(rows, "forge/"))).toEqual(["topic/global/forge.md"]) // by glob
     expect(keys(model.items(rows, "cost"))).toEqual(["cost"])
     expect(model.items(rows, "nothing like this")).toEqual([])
+  })
+
+  test("matches the start of a word, at any length, never the middle of one", () => {
+    expect(keys(model.items(rows, "surg"))).toEqual(["user/0"]) // still being typed
+    expect(keys(model.items(rows, "actors"))).toEqual([]) // inside "refactors"
+    expect(keys(model.items(rows, "api"))).toEqual(["topic/global/forge.md"])
   })
 
   test("drops a group's heading with its last matching row", () => {
@@ -75,17 +81,16 @@ describe("detail requests", () => {
   const row = (key) => rows.find((r) => r.key === key)
   test("ask for exactly what the server's detail schema admits", () => {
     expect(model.detailInput(row("user/0"))).toEqual({ kind: "entry", session: "ses_a" })
-    expect(model.detailInput(row("project/0"))).toEqual({ kind: "entry" }) // no session recorded
+    expect(model.detailInput(row("project/0"))).toBe(null) // no session recorded: nothing to ask
     expect(model.detailInput(row("topic/global/forge.md"))).toEqual({ kind: "topic", scope: "global", file: "forge.md" })
     expect(model.detailInput(row("history"))).toEqual({ kind: "history" })
   })
 })
 
 describe("formatting", () => {
-  test("sizes and times read as the TUI's do", () => {
+  test("sizes read as the TUI's do", () => {
     expect(model.size(900)).toBe("900 B")
     expect(model.size(2048)).toBe("2.0 KB")
-    expect(model.when(1785189721601)).toBe("2026-07-27 22:02")
     expect(model.updateCommand("opencode-marginalia", "0.2.0")).toBe("opencode plugin add opencode-marginalia@0.2.0")
   })
 

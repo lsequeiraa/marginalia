@@ -9,8 +9,11 @@ const view = {}
 const TEXT = { size: 13, lineHeight: 20 }
 const SMALL = { size: 12, lineHeight: 16 }
 const LARGE = { size: 15, lineHeight: 22 }
-const LIST_WIDTH = 320
+const LIST_WIDTH = 360
 const ROW_HEIGHT = 34
+// An entry runs to two lines in the list: one line showed a sixth of a
+// typical one (180 characters).
+const ENTRY_LINES = 2
 
 function heading(item) {
   return ui.text(item.title, {
@@ -29,14 +32,13 @@ function trailing(text) {
   return ui.text(text, { ...SMALL, color: "text-weaker", tabular: true, noWrap: true, shrink: false })
 }
 
-function rowContent(row, narrow) {
+function rowContent(row) {
   if (row.kind === "entry") {
+    // The text gets the room; the date is in the detail.
     return [
       ui.text(row.entry.negative ? "✗" : "·", { ...TEXT, color: row.entry.negative ? "status-danger" : "text-weaker", w: 10, shrink: false }),
-      ui.text(row.entry.text, { ...TEXT, color: "text-base", truncate: true, grow: 1, shrink: true, minW: 0 }),
-      row.stale ? ui.badge({ text: "unverified", variant: "warning" }) : null,
-      // A phone gives the text the room; the date is in the detail.
-      row.entry.date && !narrow ? trailing(row.entry.date) : null,
+      ui.text(row.entry.text, { ...TEXT, color: "text-base", wrap: true, maxLines: ENTRY_LINES, grow: 1, shrink: true, minW: 0 }),
+      row.stale ? ui.row({ shrink: false, pt: 2 }, [ui.badge({ text: "unverified", variant: "warning" })]) : null,
     ]
   }
   if (row.kind === "topic") {
@@ -66,6 +68,8 @@ view.list = function (s, a) {
         w: "full",
         grow: 1,
         minH: 0,
+        // Room for a row's focus ring, which the list would clip.
+        px: 3,
         gap: 1,
         count: items.length,
         estimatedRowHeight: ROW_HEIGHT,
@@ -76,6 +80,7 @@ view.list = function (s, a) {
           const item = items[i]
           if (item.type === "heading") return heading(item)
           const selected = item.key === s.selected
+          const entry = item.row.kind === "entry"
           return ui.row(
             {
               key: item.key,
@@ -83,18 +88,18 @@ view.list = function (s, a) {
               label: rowLabel(item.row),
               selected,
               w: "full",
-              h: ROW_HEIGHT,
+              ...(entry ? { minH: ROW_HEIGHT, py: 7 } : { h: ROW_HEIGHT }),
               px: 10,
               gap: 8,
               radius: 6,
-              align: "center",
+              align: entry ? "start" : "center",
               fill: selected ? "surface-selected" : undefined,
               hover: selected ? "surface-selected" : "surface-hover",
               press: "surface-press",
               hoverTransition: 0,
               onPress: () => a.select(item.key),
             },
-            rowContent(item.row, s.narrow),
+            rowContent(item.row),
           )
         },
       })
@@ -107,7 +112,8 @@ view.list = function (s, a) {
       icon: "magnifying-glass",
       placeholder: "Search memory",
       label: "Search memory",
-      keys: ["ArrowUp", "ArrowDown"],
+      // With text in it, Escape clears it; once empty, Escape closes the window.
+      keys: s.query ? ["ArrowUp", "ArrowDown", "Escape"] : ["ArrowUp", "ArrowDown"],
       clearable: s.query !== "",
       w: "full",
     }),
@@ -130,10 +136,16 @@ function field(label, value, extra) {
         extra,
       ])
     : stored(value, TEXT, { grow: 1, minW: 0 })
-  return ui.row({ w: "full", gap: 12, align: "start" }, [
-    ui.text(label, { ...SMALL, color: "text-weak", w: 64, shrink: false, pt: 2 }),
-    content,
-  ])
+  return ui.row({ w: "full", gap: 12, align: "start" }, [fieldLabel(label), content])
+}
+
+function fieldLabel(label) {
+  return ui.text(label, { ...SMALL, color: "text-weak", w: 84, shrink: false, pt: 2 })
+}
+
+// A field with nothing to show: why, in a weaker colour than a value.
+function absent(label, text) {
+  return ui.row({ w: "full", gap: 12, align: "start" }, [fieldLabel(label), ui.text(text, { ...TEXT, color: "text-weak", grow: 1, minW: 0 })])
 }
 
 // A column stretches what it holds; a row keeps a badge or button its own size.
@@ -169,32 +181,29 @@ function entryDetail(a, row, d) {
   if (e.negative) parts.unshift(own(ui.badge({ text: "Dead end", variant: "danger" })))
   const fields = []
   if (e.date) fields.push(field("Learned", e.date, row.stale ? ui.badge({ text: "unverified since then", variant: "warning" }) : null))
-  if (e.agent) fields.push(field("By", e.agent))
-  if (d && d.status === "ready") {
-    const session = d.data.session
-    if (session) {
-      fields.push(field("From", session.title || "(untitled session)"))
-      if (session.created) fields.push(field("On", model.when(session.created)))
-      if (session.directory) fields.push(field("In", session.directory))
-    }
-    if (fields.length) parts.push(ui.col({ w: "full", gap: 10 }, fields))
-    if (d.data.note) parts.push(note(d.data.note))
-    if (session)
-      parts.push(
-        own(
-          ui.button({
-            text: "Open conversation",
-            icon: "square-arrow-top-right",
-            variant: "outline",
-            size: "small",
-            onPress: () => a.openSession(e.session),
-          }),
-        ),
-      )
-  } else {
-    if (fields.length) parts.push(ui.col({ w: "full", gap: 10 }, fields))
-    parts.push(pending(d, a, row))
+  if (e.agent) fields.push(field("Agent", e.agent))
+  // Added by hand, or before conversations were recorded.
+  if (!e.session) fields.push(absent("Conversation", "Not recorded"))
+  const session = d && d.status === "ready" ? d.data.session : null
+  if (d && d.status === "ready" && !session) fields.push(absent("Conversation", "Not on this server"))
+  if (session) {
+    fields.push(field("Conversation", session.title || "Untitled"))
+    if (session.directory) fields.push(field("Folder", session.directory))
   }
+  if (fields.length) parts.push(ui.col({ w: "full", gap: 10 }, fields))
+  if (e.session && (!d || d.status !== "ready")) parts.push(pending(d, a, row))
+  if (session)
+    parts.push(
+      own(
+        ui.button({
+          text: "Open conversation",
+          icon: "square-arrow-top-right",
+          variant: "outline",
+          size: "small",
+          onPress: () => a.openSession(e.session),
+        }),
+      ),
+    )
   return parts
 }
 

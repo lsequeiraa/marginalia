@@ -11,15 +11,30 @@ function haystack(row) {
   return `${row.title} ${row.description}`
 }
 
+// A letter in any script, or a digit.
+function wordChar(c) {
+  return (c >= "0" && c <= "9") || c.toLowerCase() !== c.toUpperCase()
+}
+
+// `text` has a word that starts with `word`: "trap" finds "traps" and
+// "api" finds "/api/v1", but "edge" does not find "knowledge".
+function startsWord(text, word) {
+  for (let at = text.indexOf(word); at >= 0; at = text.indexOf(word, at + 1)) {
+    if (at === 0 || !wordChar(text[at - 1])) return true
+  }
+  return false
+}
+
 // The list as drawn: each group's heading before its first row. A row is
-// listed when it holds every word of the query, in any order and case.
+// listed when every word of the query starts one of its words, in any order
+// and case. Any length counts, so the list narrows as a word is typed.
 model.items = function (rows, query) {
   const words = String(query || "").toLowerCase().split(/\s+/).filter(Boolean)
   const items = []
   let group = null
   for (const row of rows) {
     const text = haystack(row).toLowerCase()
-    if (!words.every((w) => text.includes(w))) continue
+    if (!words.every((w) => startsWord(text, w))) continue
     if (row.group !== group) {
       group = row.group
       items.push({ type: "heading", key: `group/${group}`, title: group })
@@ -50,20 +65,16 @@ model.move = function (items, key, step) {
   return rows[Math.max(0, Math.min(rows.length - 1, at + step))].key
 }
 
-// What the server's detail call needs to answer for a row.
+// What the server's detail call needs to answer for a row, or null when the
+// row holds all there is: an entry with no conversation recorded.
 model.detailInput = function (row) {
-  if (row.kind === "entry") return row.entry.session ? { kind: "entry", session: row.entry.session } : { kind: "entry" }
+  if (row.kind === "entry") return row.entry.session ? { kind: "entry", session: row.entry.session } : null
   if (row.kind === "topic") return { kind: "topic", scope: row.topic.scope, file: row.topic.file }
   return { kind: row.kind }
 }
 
 model.size = function (bytes) {
   return bytes >= 1024 ? `${(bytes / 1024).toFixed(1)} KB` : `${bytes} B`
-}
-
-// As the TUI prints it: UTC, to the minute.
-model.when = function (ms) {
-  return new Date(ms).toISOString().slice(0, 16).replace("T", " ")
 }
 
 // Markdown that shows `text` exactly as written: every ASCII punctuation mark
