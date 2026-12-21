@@ -16,9 +16,9 @@ Point opencode at the working copy. Use the **directory**, which picks up both h
 { "plugins": ["/absolute/path/to/marginalia"] }
 ```
 
-For a directory target opencode joins the path directly (`<dir>/server`, `<dir>/tui`) and does **not** consult `package.json` `exports`. That is what the root `server.js` and `tui.js` shims are for; they re-export from `src/`. Published installs go through `exports` as normal.
+A directory whose `package.json` names the package and maps `exports` resolves through those exports, exactly as a published install does, so the checkout needs no entry files of its own.
 
-Symlinking the checkout into `~/.config/opencode/plugins/` works too, and is the tidier option for local development, because CLI plugins are discovered as directories there. Do not do both, or it loads twice. Local plugins are keyed by mtime, so editing a file is enough to reload the CLI half; the server half needs a restart.
+Symlinking the checkout into `~/.config/opencode/plugins/` works too, and is the tidier option for local development, because CLI plugins are discovered as directories there. Do not do both, or it loads twice. Local plugins are keyed by mtime, so editing a file is enough to reload the CLI half, and the server watches every file the server half imports, so that half reloads without a restart too.
 
 ## Releasing
 

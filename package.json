@@ -14,8 +14,6 @@
   },
   "files": [
     "src",
-    "server.js",
-    "tui.js",
     "README.md",
     "LICENSE"
   ],
