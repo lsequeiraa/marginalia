@@ -41,6 +41,23 @@ const git = async (args, cwd) => {
   }
 }
 
+// A memory write reads a file, changes it and writes it back. Two at once on
+// one file, from parallel tool calls or two sessions, would both start from
+// the same text and the later write would undo the earlier, so each waits for
+// the one before it. Kept for the whole process, since every location it
+// serves shares the user and global files.
+const writing = new Map()
+
+/** @template T @param {string} file @param {() => Promise<T>} write @returns {Promise<T>} */
+function inTurn(file, write) {
+  const run = (writing.get(file) ?? Promise.resolve()).then(write)
+  // The next write waits for this one whether it succeeded or not.
+  const settled = run.then(() => {}, () => {})
+  writing.set(file, settled)
+  settled.then(() => writing.get(file) === settled && writing.delete(file))
+  return run
+}
+
 /** @param {import("@opencode/plugin").Plugin.Context} ctx */
 export const Marginalia = async (ctx) => {
   // ---------------------------------------------------------------- locations
@@ -377,21 +394,24 @@ export const Marginalia = async (ctx) => {
     if (!verdict.ok) return verdict
 
     const target = fileIn(scope, "MEMORY.md")
-    const existing = await read(target)
-    const nodes = core.parseMemoryFile(existing ?? `# Memory — ${scopeOf(scope) === "project" ? projectName : scopeOf(scope)}\n`)
-    const conflicts = core.similarEntries(text, core.entriesOf(nodes))
+    const { conflicts, position } = await inTurn(target, async () => {
+      const existing = await read(target)
+      const nodes = core.parseMemoryFile(existing ?? `# Memory — ${scopeOf(scope) === "project" ? projectName : scopeOf(scope)}\n`)
+      const conflicts = core.similarEntries(text, core.entriesOf(nodes))
 
-    // Drop trailing blank lines first, otherwise every append leaves one behind
-    // and the index fills with blank lines.
-    while (nodes.length && nodes.at(-1).type === "raw" && !nodes.at(-1).line.trim()) nodes.pop()
-    nodes.push({ type: "entry", text: text.trim(), negative: Boolean(negative), date: today(), session: sessionID || null, agent: agent || null })
-    const next = core.serializeMemoryFile(nodes)
-    await writeAtomic(target, next.endsWith("\n") ? next : next + "\n")
-    invalidate()
+      // Drop trailing blank lines first, otherwise every append leaves one behind
+      // and the index fills with blank lines.
+      while (nodes.length && nodes.at(-1).type === "raw" && !nodes.at(-1).line.trim()) nodes.pop()
+      nodes.push({ type: "entry", text: text.trim(), negative: Boolean(negative), date: today(), session: sessionID || null, agent: agent || null })
+      const next = core.serializeMemoryFile(nodes)
+      await writeAtomic(target, next.endsWith("\n") ? next : next + "\n")
+      invalidate()
+      // The new entry is the last one.
+      return { conflicts, position: core.entriesOf(nodes).length }
+    })
 
     scheduleCommit(`${scopeOf(scope)}/MEMORY.md`)
-    // The new entry is the last one.
-    return { ok: true, conflicts, visibility: await visibility(scope, [core.entriesOf(nodes).length]) }
+    return { ok: true, conflicts, visibility: await visibility(scope, [position]) }
   }
 
   function appendResult(scope, text, r) {
@@ -686,9 +706,12 @@ export const Marginalia = async (ctx) => {
         const target = fileIn(args.scope, file)
         const where = `${scopeOf(args.scope)}/${file}`
         // Said either way, so a write meant to create a file cannot replace one unnoticed.
-        const before = await read(target)
-        await writeAtomic(target, core.serializeFrontmatter({ description: args.description, paths: args.paths }, body))
-        invalidate()
+        const before = await inTurn(target, async () => {
+          const before = await read(target)
+          await writeAtomic(target, core.serializeFrontmatter({ description: args.description, paths: args.paths }, body))
+          invalidate()
+          return before
+        })
         scheduleCommit(where)
         const parts = [before == null ? `Created ${where}.` : `Replaced ${where}, which held ${Buffer.byteLength(before, "utf8")} bytes.`]
         if (args.paths?.length) {
@@ -724,34 +747,37 @@ export const Marginalia = async (ctx) => {
       async execute(args, ctx) {
         const file = safeName(args.file)
         const target = fileIn(args.scope, file)
-        const content = await read(target)
-        if (content == null) return { content: `No such memory file: ${scopeOf(args.scope)}/${file}` }
+        // The file before and after, or why it was not changed.
+        const edit = await inTurn(target, async () => {
+          const content = await read(target)
+          if (content == null) return `No such memory file: ${scopeOf(args.scope)}/${file}`
 
-        const hits = content.split(args.old).length - 1
-        if (hits === 0) return { content: `REJECTED: "${args.old}" not found in ${scopeOf(args.scope)}/${file}.` }
-        if (hits > 1)
-          return {
-            content: `REJECTED: "${args.old}" appears ${hits} times. Include more surrounding text to make it unique.`,
+          const hits = content.split(args.old).length - 1
+          if (hits === 0) return `REJECTED: "${args.old}" not found in ${scopeOf(args.scope)}/${file}.`
+          if (hits > 1) return `REJECTED: "${args.old}" appears ${hits} times. Include more surrounding text to make it unique.`
+
+          let next = content.replace(args.old, args.new)
+          if (file === "MEMORY.md" && args.new.trim()) {
+            // Re-stamp any entry line the edit touched so corrected facts are
+            // treated as freshly verified.
+            next = next
+              .split("\n")
+              .map((line) => {
+                if (!line.includes(args.new.trim())) return line
+                const entry = core.parseEntry(line)
+                return entry ? core.formatEntry({ ...entry, date: today(), session: ctx.sessionID, agent: ctx.agent }) : line
+              })
+              .join("\n")
           }
-
-        let next = content.replace(args.old, args.new)
-        if (file === "MEMORY.md" && args.new.trim()) {
-          // Re-stamp any entry line the edit touched so corrected facts are
-          // treated as freshly verified.
-          next = next
-            .split("\n")
-            .map((line) => {
-              if (!line.includes(args.new.trim())) return line
-              const entry = core.parseEntry(line)
-              return entry ? core.formatEntry({ ...entry, date: today(), session: ctx.sessionID, agent: ctx.agent }) : line
-            })
-            .join("\n")
-        }
-        // Deleting an entry's text alone used to leave "-  <!-- date · … -->".
-        if (file === "MEMORY.md") next = core.dropEmptyEntries(next)
-        next = next.replace(/\n{3,}/g, "\n\n")
-        await writeAtomic(target, next)
-        invalidate()
+          // Deleting an entry's text alone used to leave "-  <!-- date · … -->".
+          if (file === "MEMORY.md") next = core.dropEmptyEntries(next)
+          next = next.replace(/\n{3,}/g, "\n\n")
+          await writeAtomic(target, next)
+          invalidate()
+          return { content, next }
+        })
+        if (typeof edit === "string") return { content: edit }
+        const { content, next } = edit
         scheduleCommit(`${scopeOf(args.scope)}/${file}`)
         const notes = []
         if (file === "MEMORY.md") {

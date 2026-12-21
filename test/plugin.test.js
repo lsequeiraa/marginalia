@@ -423,6 +423,25 @@ describe("memory_edit", () => {
     expect(await call("memory_edit", { scope: "project", old: "absent", new: "x" })).toContain("not found")
   })
 
+  test("writes made at once to one file all land", async () => {
+    await call("memory_append", { scope: "project", entry: "The first fact stays." })
+    await Promise.all([
+      call("memory_append", { scope: "project", entry: "Deploys go out on Fridays." }),
+      call("memory_append", { scope: "project", entry: "Tests run under bun." }),
+      call("memory_edit", { scope: "project", old: "The first fact stays.", new: "The first fact was edited." }),
+    ])
+    const file = await readMem("project")
+    expect(file).toContain("Deploys go out on Fridays.")
+    expect(file).toContain("Tests run under bun.")
+    expect(file).toContain("The first fact was edited.")
+
+    await Promise.all([
+      call("memory_write", { scope: "project", file: "a.md", content: "A." }),
+      call("memory_write", { scope: "project", file: "a.md", content: "B." }),
+    ])
+    expect(await readMem("project", "a.md")).toBe("B.\n")
+  })
+
   test("says when the entry it wrote is below what session start shows, and nothing when it removes one", async () => {
     const fact = (i) => `- Durable fact number ${i} about how this repository builds, tests and deploys, with the flags it needs.`
     await fs.mkdir(projectDir, { recursive: true })
