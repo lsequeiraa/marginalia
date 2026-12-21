@@ -1,5 +1,5 @@
-// Read-only access to opencode's session database, shared by `marginalia why`
-// and `marginalia dream`. Nothing here writes to it.
+// Read-only access to opencode's session database, shared by `marginalia why`,
+// `marginalia dream` and the plugin's usage log. Nothing here writes to it.
 //
 // opencode 2 keeps sessions in `session_v2` and `session_message` (one JSON row
 // per message: user, assistant, synthetic, compaction, ...). Since 2.4 it writes
@@ -17,12 +17,17 @@
 // exclusive built-ins, so the driver is selected at runtime.
 import os from "node:os"
 import path from "node:path"
+import { DREAM_AGENT, injectedTopics } from "./core.js"
 
-export const DB_PATH = process.env.OPENCODE_DB || path.join(os.homedir(), ".local/share/opencode/opencode.db")
+// Where opencode keeps it: OPENCODE_DB, relative to opencode's data folder
+// unless absolute. Read when used: the plugin's tests set it after other test
+// files have loaded this module.
+export const dbPath = () =>
+  path.resolve(process.env.XDG_DATA_HOME || path.join(os.homedir(), ".local/share"), "opencode", process.env.OPENCODE_DB || "opencode.db")
 
 // Both drivers expose prepare() -> { get(...p), all(...p) }; only construction
 // and the readonly option name differ.
-export async function openDb(file = DB_PATH) {
+export async function openDb(file = dbPath()) {
   try {
     if (typeof Bun !== "undefined") {
       const { Database } = await import("bun:sqlite")
@@ -211,6 +216,70 @@ export function topicInjections(db, since) {
   const re = /Memory for [^\n]*? \(((?:user|global|project)\/[^)\s]+\.md)\):/g
   for (const r of rows) for (const m of String(r.data).matchAll(re)) counts.set(m[1], (counts.get(m[1]) ?? 0) + 1)
   return counts
+}
+
+// What topicUses needs of a tool call, picked out in SQL: handing a read's
+// whole result to JavaScript would parse every file an agent ever read. A
+// result is a list of parts, or a string in calls opencode recorded before 2.0.
+const USE_COLUMNS = (part) => `json_extract(${part}, '$.name') AS name,
+       json_extract(${part}, '$.state.input.scope') AS scope,
+       json_extract(${part}, '$.state.input.file') AS file,
+       CASE json_type(${part}, '$.state.content')
+         WHEN 'array' THEN (SELECT group_concat(json_extract(c.value, '$.text'), char(10)) FROM json_each(${part}, '$.state.content') c
+                             WHERE c.type = 'object' AND instr(ifnull(json_extract(c.value, '$.text'), ''), '<system-reminder>') > 0)
+         WHEN 'text' THEN json_extract(${part}, '$.state.content')
+       END AS text`
+const IS_USE = (part) =>
+  `json_extract(${part}, '$.name') IN ('read', 'memory_read') AND json_extract(${part}, '$.state.status') = 'completed'`
+
+/**
+ * Each time a topic file reached an agent from `since` to before `until` (ms),
+ * oldest first: loaded with a file a read named, or read by memory_read. A
+ * dream reading files to tidy them is not use, so its sessions are left out. Both
+ * the part rows and what older messages hold inline, a slice at a time,
+ * awaiting `pause` between slices so that a server reading this goes on
+ * answering meanwhile: messages by the day, through their time index, and part
+ * rows, which have none, by `slice` rows.
+ * @param {any} db
+ * @param {number} since
+ * @param {number} until
+ * @returns {Promise<{ at: number, session: string, how: "loaded" | "read", scope: string, file: string }[]>}
+ */
+export async function topicUses(db, since, until, { slice = 2000, pause = () => new Promise((r) => setTimeout(r, 0)) } = {}) {
+  const rows = []
+  if (hasTable(db, "session_message")) {
+    const query = db.prepare(
+      `SELECT m.session_id AS session, m.time_created AS at, ${USE_COLUMNS("j.value")}
+         FROM session_message m, json_each(m.data, '$.content') j
+        WHERE m.time_created >= ? AND m.time_created < ? AND m.type = 'assistant'
+          AND j.type = 'object' AND ${IS_USE("j.value")}`,
+    )
+    for (let from = since; from < until; from += 86_400_000) {
+      rows.push(...query.all(from, Math.min(from + 86_400_000, until)))
+      await pause()
+    }
+  }
+  if (hasTable(db, "session_part")) {
+    const query = db.prepare(
+      `SELECT session_id AS session, time_created AS at, ${USE_COLUMNS("data")} FROM session_part
+        WHERE rowid > ? AND rowid <= ? AND time_created >= ? AND time_created < ? AND type = 'tool' AND ${IS_USE("data")}`,
+    )
+    const last = db.prepare("SELECT max(rowid) AS n FROM session_part").get()?.n ?? 0
+    for (let from = 0; from < last; from += slice) {
+      rows.push(...query.all(from, from + slice, since, until))
+      await pause()
+    }
+  }
+  const dreams = new Set(hasTable(db, "session_v2") ? db.prepare("SELECT id FROM session_v2 WHERE agent = ?").all(DREAM_AGENT).map((s) => s.id) : [])
+  const uses = []
+  for (const r of rows) {
+    if (dreams.has(r.session)) continue
+    const use = (how, scope, file) => uses.push({ at: r.at, session: r.session, how, scope, file })
+    if (r.name === "memory_read") {
+      if (typeof r.file === "string" && r.file.endsWith(".md") && r.file !== "MEMORY.md") use("read", r.scope, r.file)
+    } else for (const t of injectedTopics(r.text)) use("loaded", t.scope, t.file)
+  }
+  return uses.sort((a, b) => a.at - b.at)
 }
 
 // ---------------------------------------------------------------- transcripts

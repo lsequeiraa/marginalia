@@ -1007,9 +1007,8 @@ async function dreamOn(options, server) {
         mem("config", "user.name", "opencode")
       }
     }
-    const ignore = (await store.read(path.join(MEM, ".gitignore"))) ?? ""
-    const wanted = ["*.tmp-*", ".dream/"].filter((l) => !ignore.split("\n").includes(l))
-    if (wanted.length) await fs.writeFile(path.join(MEM, ".gitignore"), `${ignore}${ignore && !ignore.endsWith("\n") ? "\n" : ""}${wanted.join("\n")}\n`)
+    const ignore = core.withStoreIgnores(await store.read(path.join(MEM, ".gitignore")))
+    if (ignore != null) await fs.writeFile(path.join(MEM, ".gitignore"), ignore)
     mem("add", "-A")
     mem("commit", "-q", "-m", "memory: before dream")
     if (!mem("rev-parse", "HEAD").ok) {

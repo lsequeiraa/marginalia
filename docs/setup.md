@@ -69,6 +69,8 @@ opencode resolves all three from one package via the `exports` map, so a single 
 
 The app window needs opencode 2.6.6 or later. Each browser asks once whether to enable it, listing the one thing it may do: call the server plugin (`server-rpc`). It asks again after an update, because what it trusts is the exact files.
 
+The window opens on an overview: what memory costs each turn, the days it learned something, what changed lately, and which topic files agents used. That last part comes from a log the server half keeps in the store's `.usage/` folder, one line each time a topic file reaches an agent, which git ignores. The first time the window opens, the log is seeded with the last 30 days from opencode's database.
+
 If you run the terminal client against a *remote* server, register the terminal half separately so it stays local:
 
 ```jsonc

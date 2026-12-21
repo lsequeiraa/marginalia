@@ -2,6 +2,7 @@
 // exercised against a real temporary filesystem.
 import { afterAll, beforeEach, describe, expect, test } from "bun:test"
 import { $ } from "bun"
+import { Database } from "bun:sqlite"
 import fs from "node:fs/promises"
 import * as core from "../src/core.js"
 import os from "node:os"
@@ -11,9 +12,13 @@ const ROOT = await fs.mkdtemp(path.join(os.tmpdir(), "oc-mem-test-"))
 const MEM = path.join(ROOT, "memory")
 const WORK = path.join(ROOT, "repo")
 await fs.mkdir(WORK, { recursive: true })
+const DAY = 86_400_000
 
 // MEM_DIR is read at module scope, so the env var must be set before importing.
 process.env.MARGINALIA_DIR = MEM
+// Never this machine's own sessions: the usage log reads the database once.
+const NO_DB = path.join(ROOT, "no.db")
+process.env.OPENCODE_DB = NO_DB
 const { Marginalia } = await import("../src/plugin.js")
 
 afterAll(() => fs.rm(ROOT, { recursive: true, force: true }))
@@ -838,13 +843,14 @@ describe("the dream agent", () => {
 describe("the memory window's calls", () => {
   const rpc = () => hooks.rpcs.marginalia
   const overview = () => rpc().handlers.overview({}, {})
+  const insights = () => rpc().handlers.insights({}, {})
   const detail = (input) => rpc().handlers.detail(input, {})
 
   test("are registered as the marginalia RPC, with a schema admitting each kind detail answers", () => {
     const { definition } = rpc()
     expect(definition.id).toBe("marginalia")
-    expect(Object.keys(definition.methods).sort()).toEqual(["detail", "overview"])
-    expect(definition.methods.detail.input.properties.kind.enum).toEqual(["entry", "topic", "help", "cost", "history", "version", "path"])
+    expect(Object.keys(definition.methods).sort()).toEqual(["activity", "detail", "insights", "overview", "search"])
+    expect(definition.methods.detail.input.properties.kind.enum).toEqual(["entry", "topic", "help", "version", "path"])
   })
 
   test("overview lists every entry and topic of this location, grouped, with the summary", async () => {
@@ -860,7 +866,10 @@ describe("the memory window's calls", () => {
     const topic = out.rows.find((r) => r.kind === "topic")
     expect(topic.topic).toMatchObject({ scope: "project", file: "solver.md", paths: ["src/**"] })
     expect(topic.topic.body).toBeUndefined() // bodies come through detail, one at a time
-    expect(out.rows.at(-1).kind).toBe("path")
+    // The overview shows the cost and history, and links to the rest.
+    expect(out.rows.at(-1).kind).toBe("topic")
+    expect(out.links.map((l) => l.key)).toEqual(["help", "version", "path"])
+    expect(out.links[0].title).toBe("How memory works")
     expect(new Set(out.rows.map((r) => r.key)).size).toBe(out.rows.length)
   })
 
@@ -891,23 +900,146 @@ describe("the memory window's calls", () => {
     expect(await detail({ kind: "topic", scope: "global", file: "missing.md" })).toEqual({ body: null })
   })
 
-  test("the cost detail totals to the overview's token count", async () => {
+  test("insights give the cost in rows totalling the overview's token count, and count facts and conversations", async () => {
     await call("memory_append", { scope: "project", entry: "A durable fact." })
-    const { rows, footnote } = await detail({ kind: "cost" })
-    expect(rows.at(-1).label).toBe("total")
-    expect(`≈${rows.at(-1).tokens} tokens of context`).toBe((await overview()).summary.at(-1))
-    expect(rows.find((r) => r.label === path.basename(WORK)).note).toBe("1 entry")
-    expect(footnote).toContain("not counted")
+    const { cost, facts } = await insights()
+    expect(cost.rows.at(-1).label).toBe("total")
+    expect(`≈${cost.rows.at(-1).tokens} tokens of context`).toBe((await overview()).summary.at(-1))
+    expect(cost.rows.find((r) => r.label === path.basename(WORK)).note).toBe("1 entry")
+    expect(cost.footnote).toContain("not counted")
+    expect(facts).toEqual({ count: 1, conversations: 1 })
   })
 
-  test("history lists the store's commits, newest first", async () => {
-    expect(await detail({ kind: "history" })).toEqual({ commits: [] })
-    await call("memory_append", { scope: "project", entry: "A durable fact." })
-    await hooks.dispose() // commits what is pending
-    const { commits } = await detail({ kind: "history" })
-    expect(commits).toHaveLength(1)
-    expect(commits[0].date).toMatch(/^\d{4}-\d{2}-\d{2}$/)
-    expect(commits[0].subject).toBe("memory: project/MEMORY.md")
+  // A commit as the store would have it, dated `daysAgo` days back.
+  const commitAt = async (daysAgo, subject) => {
+    const when = new Date(Date.now() - daysAgo * DAY).toISOString()
+    const env = { ...process.env, GIT_AUTHOR_DATE: when, GIT_COMMITTER_DATE: when }
+    await $`git add -A`.cwd(MEM).env(env).quiet()
+    await $`git -c user.name=t -c user.email=t@example.com commit -q -m ${subject}`.cwd(MEM).env(env).quiet()
+  }
+
+  test("insights tell what each day learned, changed and removed, from the store's history", async () => {
+    const line = (text) => core.formatEntry({ text, date: "2026-12-01", session: "ses_test01", agent: "build" })
+    const index = (lines) => fs.writeFile(path.join(MEM, "global", "MEMORY.md"), `# Memory — global\n${lines.map(line).join("\n")}\n`)
+    const topic = (body) => fs.writeFile(path.join(MEM, "global", "forge.md"), body)
+    await fs.mkdir(path.join(MEM, "global"), { recursive: true })
+    await $`git init -q`.cwd(MEM).quiet()
+    await index(["The forge runs Forgejo 15 on the hub host.", "An old note about the build cache."])
+    await topic("# Forge\n")
+    await commitAt(2, "memory: global/MEMORY.md, global/forge.md")
+    await index(["The forge runs Forgejo 16 on the hub host.", "Releases are tagged by hand."])
+    await topic("# Forge\nMore.\n")
+    await commitAt(0, "memory: global/MEMORY.md, global/forge.md")
+
+    const out = await insights()
+    const today = core.localDay(Date.now())
+    const before = core.localDay(Date.now() - 2 * DAY)
+    expect(out.activity).toEqual({
+      since: core.activitySince(new Date()),
+      today,
+      days: [
+        { day: today, learned: 1, changed: 2, removed: 1 },
+        { day: before, learned: 3, changed: 0, removed: 0 },
+      ],
+    })
+    const [latest] = out.lately
+    expect(latest.items).toHaveLength(4)
+    expect(latest.items).toContainEqual(
+      expect.objectContaining({
+        kind: "changed",
+        scope: "global",
+        text: "The forge runs Forgejo 16 on the hub host.",
+        previous: "The forge runs Forgejo 15 on the hub host.",
+        agent: "build",
+        session: "ses_test01",
+      }),
+    )
+    expect(latest.items).toContainEqual(expect.objectContaining({ kind: "learned", text: "Releases are tagged by hand." }))
+    expect(latest.items).toContainEqual(expect.objectContaining({ kind: "removed", text: "An old note about the build cache.", session: null }))
+    expect(latest.items).toContainEqual(expect.objectContaining({ kind: "changed", scope: "global", topic: "forge.md" }))
+    expect((await rpc().handlers.activity({ day: today }, {})).day).toEqual(latest)
+    expect((await rpc().handlers.activity({ day: "2020-01-01" }, {})).day).toEqual({ day: "2020-01-01", learned: 0, changed: 0, removed: 0, items: [] })
+  })
+
+  test("insights on a store with no history yet show none", async () => {
+    const out = await insights()
+    expect(out.activity.days).toEqual([])
+    expect(out.lately).toEqual([])
+    expect(out.usage).toEqual({ days: 0, topics: [] })
+  })
+
+  test("a topic file an agent read or had loaded counts as used, and the log stays out of git", async () => {
+    await call("memory_write", { scope: "project", file: "solver.md", content: "Allocation is the bottleneck.", paths: ["src/**"] })
+    await call("memory_write", { scope: "global", file: "idle.md", content: "Nothing reads this." })
+    await call("memory_read", { scope: "project", file: "solver.md" })
+    // An index is not a topic file, and a dream reading files to tidy them is not use.
+    await call("memory_read", { scope: "project" })
+    await hooks.tool.memory_read.execute({ scope: "global", file: "idle.md" }, { ...ctx, agent: core.DREAM_AGENT })
+    await hooks["tool.execute.after"](
+      { tool: "read", sessionID: "ses_p", callID: "c1", args: { filePath: path.join(WORK, "src/a.js") } },
+      { title: "read", output: "FILE CONTENTS", metadata: {} },
+    )
+    const { usage } = await insights()
+    expect(usage.topics).toEqual([{ scope: "project", file: "solver.md", loaded: 1, read: 1 }])
+    await hooks.dispose()
+    expect(await fs.readFile(path.join(MEM, ".gitignore"), "utf8")).toContain(".usage/")
+    const tracked = (await $`git ls-files`.cwd(MEM).quiet()).stdout.toString()
+    expect(tracked).toContain("solver.md")
+    expect(tracked).not.toContain(".usage")
+  })
+
+  test("the first insights take in the uses opencode's database holds from before the log, once per store", async () => {
+    const file = path.join(ROOT, "opencode.db")
+    await fs.rm(file, { force: true })
+    const db = new Database(file)
+    db.exec(`CREATE TABLE session_v2 (id text primary key, title text, directory text, agent text, parent_id text,
+                                      time_created integer, time_updated integer);
+             CREATE TABLE session_part (message_id text, session_id text, ordinal integer, type text, call_id text,
+                                        time_created integer, time_updated integer, data text)`)
+    const at = Date.now() - 2 * DAY
+    db.prepare("INSERT INTO session_v2 VALUES (?, ?, ?, ?, ?, ?, ?)").run("ses_old", "", WORK, "build", null, at - 40 * DAY, at)
+    const part = (ordinal, name, input, content) =>
+      db
+        .prepare("INSERT INTO session_part VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
+        .run("msg_1", "ses_old", ordinal, "tool", null, at + ordinal, at, JSON.stringify({ type: "tool", name, state: { status: "completed", input, content } }))
+    const reminder = core.renderPathScoped({ scope: "project", file: "solver.md", paths: ["src/**"], body: "Allocation." })
+    part(0, "read", { path: "src/a.js" }, [{ type: "text", text: "1: a" }, { type: "text", text: reminder }])
+    part(1, "memory_read", { scope: "global", file: "forge.md" }, [{ type: "text", text: "# Forge" }])
+    part(2, "memory_read", { scope: "global", file: "gone.md" }, [{ type: "text", text: "# Gone" }])
+    db.close()
+
+    await call("memory_write", { scope: "project", file: "solver.md", content: "Allocation.", paths: ["src/**"] })
+    await call("memory_write", { scope: "global", file: "forge.md", content: "# Forge" })
+    // Logged as it happens, which is after what the database holds.
+    await call("memory_read", { scope: "global", file: "forge.md" })
+    process.env.OPENCODE_DB = file
+    try {
+      const { usage } = await insights()
+      expect(usage.days).toBe(core.USAGE_DAYS)
+      expect(usage.topics).toEqual([
+        { scope: "global", file: "forge.md", loaded: 0, read: 2 },
+        { scope: "project", file: "solver.md", loaded: 1, read: 0 },
+      ])
+      // A file the store no longer has is left out of the log.
+      const logged = await Promise.all((await fs.readdir(path.join(MEM, core.USAGE_DIR))).map((f) => fs.readFile(path.join(MEM, core.USAGE_DIR, f), "utf8")))
+      expect(logged.join("")).not.toContain("gone.md")
+      // Another server sharing the store finds it done.
+      const other = harness()
+      const dispose = await Marginalia(other.context)
+      expect((await other.adapter.rpcs.marginalia.handlers.insights({}, {})).usage).toEqual(usage)
+      await dispose()
+    } finally {
+      process.env.OPENCODE_DB = NO_DB
+    }
+  })
+
+  test("search finds words inside topic files, with the line that has the most of them", async () => {
+    await call("memory_write", { scope: "global", file: "forge.md", content: "# Forge\n\nThe review API has no resolve endpoint.\n", description: "Forge notes" })
+    await call("memory_write", { scope: "project", file: "solver.md", content: "Allocation is the bottleneck." })
+    expect((await rpc().handlers.search({ query: "resolve endpoint" }, {})).results).toEqual([
+      { scope: "global", file: "forge.md", line: "The review API has no resolve endpoint.", hits: 1 },
+    ])
+    expect((await rpc().handlers.search({ query: "zebra" }, {})).results).toEqual([])
   })
 
   test("help, version and storage answer from what the TUI shows", async () => {

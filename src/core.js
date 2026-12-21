@@ -1390,6 +1390,260 @@ export function menuParts({ userEntries = [], globalEntries = [], projectEntries
 
 export const STORAGE_NOTE = "Plain markdown in a git repo. Safe to read, edit or delete by hand."
 
+// ------------------------------------------------------------------- activity
+
+// What the store's history says was learned, from two `git log` outputs over
+// the same paths, both with --format=ACTIVITY_FORMAT: one `-p --unified=0` over
+// the MEMORY.md indexes, one `--name-status` over everything. A commit groups
+// whatever one debounced write or one dream changed.
+export const ACTIVITY_FORMAT = "%x1e%H%x1f%aI%x1f%s"
+
+const scopeOfStorePath = (p) => (p.startsWith("user/") ? "user" : p.startsWith("global/") ? "global" : "project")
+
+function commitsOf(log) {
+  return String(log ?? "")
+    .split("\x1e")
+    .filter((chunk) => chunk.includes("\x1f"))
+    .map((chunk) => {
+      const [head, ...lines] = chunk.split("\n")
+      const [hash, iso, subject] = head.split("\x1f")
+      return { hash, at: Date.parse(iso), subject: subject ?? "", lines }
+    })
+}
+
+// The entries a commit took out of and put into each index.
+function entryDiff(lines) {
+  const removed = []
+  const added = []
+  let file = null
+  let inHunk = false
+  for (const line of lines) {
+    const header = /^diff --git a\/.* b\/(.*)$/.exec(line)
+    if (header) {
+      file = header[1]
+      inHunk = false
+      continue
+    }
+    if (line.startsWith("@@")) {
+      inHunk = true
+      continue
+    }
+    if (!inHunk || !file || (line[0] !== "-" && line[0] !== "+")) continue
+    const entry = parseEntry(line.slice(1))
+    if (!entry?.text) continue
+    ;(line[0] === "-" ? removed : added).push({ ...entry, file })
+  }
+  return { removed, added }
+}
+
+const sameFact = (a, b) => a.text === b.text && a.negative === b.negative
+
+// Which of the facts added reword which of those removed, closest first: an
+// addition and a removal this close in wording are one change. Set on the
+// store's own history, where pairs down to 0.35 were each one fact reworded
+// or condensed.
+const REWORDED = { score: 0.35, shared: 4 }
+
+function rewordings(added, removed) {
+  const pairs = []
+  for (const a of added)
+    for (const r of removed) {
+      const s = similarity(a.text, r.text)
+      if (s.score >= REWORDED.score && s.shared >= REWORDED.shared) pairs.push({ a, r, score: s.score })
+    }
+  const paired = new Map()
+  const taken = new Set()
+  for (const p of pairs.sort((x, y) => y.score - x.score)) {
+    if (paired.has(p.a) || taken.has(p.r)) continue
+    paired.set(p.a, p.r)
+    taken.add(p.r)
+  }
+  return paired
+}
+
+// Pure: each fact a commit learned, changed or removed, newest first. A fact
+// whose text is the same on both sides was only moved or re-stamped, which is
+// not news. A removal and an addition close enough in wording are one change;
+// what is left over was learned, or removed. Topic files count by the file.
+// `dream` carries the dream's title, so a UI can show its changes as one.
+export function parseActivity(entryLog, topicLog) {
+  const items = []
+  for (const c of commitsOf(entryLog)) {
+    const dream = c.subject.startsWith("dream:") ? c.subject.slice(6).trim() : null
+    const { removed, added } = entryDiff(c.lines)
+    const gone = removed.filter((r) => !added.some((a) => sameFact(a, r)))
+    const fresh = added.filter((a) => !removed.some((r) => sameFact(a, r)))
+    const paired = rewordings(fresh, gone)
+    const taken = new Set(paired.values())
+    const item = (kind, e, extra = {}) => ({
+      at: c.at,
+      commit: c.hash,
+      kind,
+      scope: scopeOfStorePath(e.file),
+      text: e.text,
+      negative: e.negative,
+      agent: kind === "removed" ? null : e.agent,
+      session: kind === "removed" ? null : e.session,
+      dream,
+      ...extra,
+    })
+    for (const a of fresh) items.push(paired.has(a) ? item("changed", a, { previous: paired.get(a).text }) : item("learned", a))
+    for (const r of gone) if (!taken.has(r)) items.push(item("removed", r))
+  }
+  const TOPIC_KIND = { A: "learned", M: "changed", D: "removed" }
+  for (const c of commitsOf(topicLog)) {
+    const dream = c.subject.startsWith("dream:") ? c.subject.slice(6).trim() : null
+    for (const line of c.lines) {
+      const m = /^([AMD])\t(.+\.md)$/.exec(line)
+      if (!m || m[2].endsWith("/MEMORY.md") || m[2] === "MEMORY.md") continue
+      const file = m[2].slice(m[2].lastIndexOf("/") + 1)
+      items.push({ at: c.at, commit: c.hash, kind: TOPIC_KIND[m[1]], scope: scopeOfStorePath(m[2]), topic: file, dream })
+    }
+  }
+  return items.sort((x, y) => y.at - x.at)
+}
+
+// The local calendar day a moment falls on, as YYYY-MM-DD.
+export function localDay(ms) {
+  const d = new Date(ms)
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`
+}
+
+// Pure: each day that saw a change, newest first, with what it came to by the
+// end of that day. A fact learned and reworded the same day was learned, in
+// its last wording; learned and removed again, it is not news. A rewording
+// spread over two commits is a change, as within one. A topic file counts
+// once a day however often it was saved. A change keeps the commit, time and
+// dream of its last step.
+export function dailyActivity(items) {
+  const byDay = new Map()
+  for (const it of [...items].sort((x, y) => x.at - y.at)) {
+    const day = localDay(it.at)
+    if (!byDay.has(day)) byDay.set(day, [])
+    byDay.get(day).push(it)
+  }
+  const id = (e) => `${e.negative ? "✗" : ""}${e.text}`
+  const step = (from, it) => ({ ...from, at: it.at, commit: it.commit, dream: it.dream })
+  const days = []
+  for (const [day, list] of byDay) {
+    const facts = new Map()
+    const topics = new Map()
+    for (const it of list) {
+      if (it.topic) {
+        const file = `${it.scope}/${it.topic}`
+        const was = topics.get(file)
+        if (!was) topics.set(file, it)
+        else if (it.kind === "removed") was.kind === "learned" ? topics.delete(file) : topics.set(file, step(was, it))
+        else topics.set(file, step({ ...was, kind: was.kind === "learned" ? "learned" : "changed" }, it))
+        continue
+      }
+      if (it.kind === "learned") {
+        const was = facts.get(id(it))
+        // Taken out and put back the same day: moved, which is not news.
+        if (was?.kind === "removed") facts.delete(id(it))
+        else facts.set(id(it), it)
+      } else if (it.kind === "changed") {
+        const key = id({ negative: it.negative, text: it.previous })
+        const was = facts.get(key)
+        if (was && was.kind !== "removed") {
+          facts.delete(key)
+          facts.set(id(it), step({ ...was, text: it.text, negative: it.negative, agent: it.agent ?? was.agent, session: it.session ?? was.session }, it))
+        } else facts.set(id(it), it)
+      } else {
+        const was = facts.get(id(it))
+        if (was?.kind === "learned") facts.delete(id(it))
+        else if (was?.kind === "changed")
+          facts.set(id(it), step({ ...it, text: was.previous, agent: null, session: null }, it))
+        else facts.set(id(it), it)
+      }
+    }
+    // The new wording added in one commit and the old removed in another,
+    // dated by the later of them.
+    const left = [...facts.values()]
+    const paired = rewordings(
+      left.filter((i) => i.kind === "learned"),
+      left.filter((i) => i.kind === "removed"),
+    )
+    for (const [a, r] of paired) {
+      facts.delete(id(r))
+      facts.set(id(a), { ...step(a, r.at > a.at ? r : a), kind: "changed", previous: r.text })
+    }
+    const kept = [...facts.values(), ...topics.values()].sort((x, y) => y.at - x.at)
+    if (!kept.length) continue
+    const count = (kind) => kept.filter((i) => i.kind === kind).length
+    days.push({ day, learned: count("learned"), changed: count("changed"), removed: count("removed"), items: kept })
+  }
+  return days.sort((a, b) => (a.day < b.day ? 1 : -1))
+}
+
+// The first day of the activity grid: the Monday `weeks - 1` weeks before the
+// one `now` falls in, so the grid ends with the current week.
+export function activitySince(now = new Date(), weeks = 26) {
+  const d = new Date(now.getFullYear(), now.getMonth(), now.getDate())
+  d.setDate(d.getDate() - ((d.getDay() + 6) % 7) - (weeks - 1) * 7)
+  return localDay(d.getTime())
+}
+
+// ---------------------------------------------------------------------- usage
+
+// What the store keeps out of git: files being written, a dream's own state,
+// and the usage log.
+export const STORE_IGNORES = ["*.tmp-*", ".dream/", ".usage/"]
+
+// Pure: a .gitignore with whatever STORE_IGNORES it lacks added, or null when
+// it has them all.
+export function withStoreIgnores(content) {
+  const base = String(content ?? "")
+  const missing = STORE_IGNORES.filter((line) => !base.split("\n").includes(line))
+  if (!missing.length) return null
+  return `${base}${base && !base.endsWith("\n") ? "\n" : ""}${missing.join("\n")}\n`
+}
+
+// Each time a topic file reaches an agent, the plugin adds a line to the usage
+// log: { at, how, path }, `how` being "loaded" (with a file it names) or "read"
+// (by memory_read), `path` its place in the store, such as "global/x.md". One
+// file a month, `.usage/<YYYY-MM>.jsonl`, so the log is only ever appended to.
+export const USAGE_DIR = ".usage"
+export const USAGE_DAYS = 30
+export const usageFile = (ms) => `${localDay(ms).slice(0, 7)}.jsonl`
+
+// The usage files that can hold a use from `from` on, up to `to`.
+export function usageFiles(from, to) {
+  const files = []
+  const d = new Date(from)
+  d.setDate(1)
+  while (d.getTime() <= to) {
+    files.push(usageFile(d.getTime()))
+    d.setMonth(d.getMonth() + 1)
+  }
+  return files
+}
+
+export function parseUsage(text) {
+  const uses = []
+  for (const line of String(text ?? "").split("\n")) {
+    if (!line.trim()) continue
+    try {
+      const u = JSON.parse(line)
+      if (typeof u.at === "number" && typeof u.path === "string" && (u.how === "loaded" || u.how === "read")) uses.push(u)
+    } catch {}
+  }
+  return uses
+}
+
+// Pure: how often each topic file in `topics` ({ scope, file, path }) was used
+// from `since` to `now`, most used first; topics with no use are left out.
+export function usageCounts(uses, topics, since, now = Date.now()) {
+  const byPath = new Map(topics.map((t) => [t.path, { scope: t.scope, file: t.file, loaded: 0, read: 0 }]))
+  for (const u of uses) {
+    const t = byPath.get(u.path)
+    if (t && u.at >= since && u.at <= now) t[u.how]++
+  }
+  return [...byPath.values()]
+    .filter((t) => t.loaded + t.read > 0)
+    .sort((a, b) => b.loaded + b.read - (a.loaded + a.read) || (a.file < b.file ? -1 : 1))
+}
+
 // Greedy word wrap for the TUI's alerts, which render one text node each and
 // do not reflow. Lines that start with a space are kept as they are.
 export function wrap(text, width) {
@@ -1570,4 +1824,13 @@ export function renderPathScoped({ scope, file, paths, body, limit = LIMITS.path
     content = content.slice(0, limit) + "\n… (truncated; memory_read for the rest)"
   }
   return `<system-reminder>\nMemory for ${paths.join(", ")} (${scope}/${file}):\n${content}\n</system-reminder>`
+}
+
+// Pure: the topic files a read tool's result carried, as { scope, file }, from
+// the reminders renderPathScoped writes. Their line breaks are real ones, so
+// source code that builds a reminder, like the line above, is not taken for one.
+export function injectedTopics(text) {
+  return [...String(text ?? "").matchAll(/<system-reminder>\nMemory for [^\n]* \((user|global|project)\/([^\s()/]+\.md)\):\n/g)].map(
+    (m) => ({ scope: m[1], file: m[2] }),
+  )
 }

@@ -134,7 +134,7 @@ About 310 tokens on an empty store, then about 20 per fact, up to a ceiling of a
 | Variable | |
 |---|---|
 | `MARGINALIA_DIR` | storage location (default `~/.local/share/marginalia`) |
-| `OPENCODE_DB` | opencode database read by `marginalia why` and `marginalia dream` |
+| `OPENCODE_DB` | opencode database read by `marginalia why`, `marginalia dream` and the app window's first overview |
 | `MARGINALIA_OPENCODE` | the `opencode` binary `marginalia dream` runs (default: `opencode` on `PATH`) |
 
 ## Requirements

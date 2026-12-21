@@ -2,11 +2,13 @@ import { describe, expect, test } from "bun:test"
 import {
   HELP,
   LIMITS,
+  activitySince,
   browseRows,
   buildOptions,
   checkIndexLimits,
   costBreakdown,
   costRows,
+  dailyActivity,
   daysBetween,
   dropEmptyEntries,
   entriesOf,
@@ -16,15 +18,18 @@ import {
   formatProvenance,
   formatSearch,
   globToRegExp,
+  injectedTopics,
   isStale,
   lintEntry,
   matchesPaths,
   menuParts,
   menuTitle,
   orderTopics,
+  parseActivity,
   parseEntry,
   parseFrontmatter,
   parseMemoryFile,
+  parseUsage,
   projectKey,
   provenanceNote,
   relevantTopics,
@@ -36,7 +41,10 @@ import {
   similarEntries,
   similarity,
   tokenize,
+  usageCounts,
+  usageFiles,
   visibilityNote,
+  withStoreIgnores,
   wrap,
 } from "../src/core.js"
 
@@ -1053,4 +1061,155 @@ describe("formatProvenance", () => {
 test("estimateTokens is proportional to bytes", () => {
   expect(estimateTokens("abcd")).toBe(1)
   expect(estimateTokens("")).toBe(0)
+})
+
+describe("activity", () => {
+  // Git's log in ACTIVITY_FORMAT: a commit's hash, author date and subject, then its lines.
+  const commit = (hash, iso, subject, lines) => `\x1e${hash}\x1f${iso}\x1f${subject}\n${lines.join("\n")}\n`
+  const entry = (text, extra = {}) => formatEntry({ text, date: "2026-12-01", session: "ses_a", agent: "build", ...extra })
+  const diff = (file, removed, added) => [
+    `diff --git a/${file} b/${file}`,
+    `--- a/${file}`,
+    `+++ b/${file}`,
+    "@@ -2 +2 @@",
+    ...removed.map((l) => `-${l}`),
+    ...added.map((l) => `+${l}`),
+  ]
+
+  test("reads a reworded fact as one change, and a moved or re-stamped one as no news", () => {
+    const log = commit("c1", "2026-12-21T10:00:00Z", "memory: global/MEMORY.md, user/MEMORY.md", [
+      ...diff(
+        "global/MEMORY.md",
+        [entry("The forge runs Forgejo 15 on the hub host."), entry("Prefers tabs over spaces."), entry("Uses bun for tests.")],
+        [entry("The forge runs Forgejo 16 on the hub host."), entry("Uses bun for tests.", { date: "2026-12-21" }), entry("A new rule about releases.")],
+      ),
+      ...diff("user/MEMORY.md", [], [entry("Prefers tabs over spaces.")]),
+    ])
+    const items = parseActivity(log, "")
+    expect(items.map((i) => [i.kind, i.scope, i.text])).toEqual([
+      ["changed", "global", "The forge runs Forgejo 16 on the hub host."],
+      ["learned", "global", "A new rule about releases."],
+    ])
+    expect(items[0]).toMatchObject({ previous: "The forge runs Forgejo 15 on the hub host.", agent: "build", session: "ses_a", commit: "c1", dream: null })
+  })
+
+  test("keeps a dream's title, and counts topic files by the file", () => {
+    const entries = commit("d1", "2026-12-21T10:00:00Z", "dream: tidy the forge notes", diff("global/MEMORY.md", [entry("Old forge fact.")], []))
+    const topics = commit("d1", "2026-12-21T10:00:00Z", "dream: tidy the forge notes", [
+      "M\tglobal/MEMORY.md",
+      "A\tglobal/forge.md",
+      "M\tprojects/app-1/solver.md",
+      "D\tuser/old.md",
+    ])
+    const items = parseActivity(entries, topics)
+    expect(items.every((i) => i.dream === "tidy the forge notes")).toBe(true)
+    expect(items.filter((i) => i.topic).map((i) => [i.kind, i.scope, i.topic])).toEqual([
+      ["learned", "global", "forge.md"],
+      ["changed", "project", "solver.md"],
+      ["removed", "user", "old.md"],
+    ])
+    expect(items.find((i) => !i.topic)).toMatchObject({ kind: "removed", text: "Old forge fact.", agent: null, session: null })
+  })
+
+  test("sums a day up as it ended", () => {
+    const at = (h) => new Date(2026, 11, 21, h).getTime()
+    const fact = (h, kind, text, extra = {}) => ({ at: at(h), commit: `c${h}`, kind, scope: "global", text, negative: false, agent: "build", session: "ses_a", dream: null, ...extra })
+    const topic = (h, kind, file) => ({ at: at(h), commit: `c${h}`, kind, scope: "global", topic: file, dream: null })
+    const [day] = dailyActivity([
+      fact(9, "learned", "Draft wording."),
+      fact(10, "changed", "Final wording.", { previous: "Draft wording." }),
+      fact(9, "learned", "Said and taken back."),
+      fact(11, "removed", "Said and taken back."),
+      fact(9, "changed", "Second wording.", { previous: "First wording." }),
+      fact(12, "removed", "Second wording."),
+      fact(9, "removed", "Moved to another index."),
+      fact(13, "learned", "Moved to another index."),
+      topic(9, "changed", "a.md"),
+      topic(10, "changed", "a.md"),
+      topic(9, "learned", "b.md"),
+      topic(11, "changed", "b.md"),
+      topic(9, "learned", "c.md"),
+      topic(12, "removed", "c.md"),
+    ])
+    expect(day.day).toBe("2026-12-21")
+    expect(day.items.map((i) => [i.kind, i.text ?? i.topic])).toEqual([
+      ["removed", "First wording."],
+      ["learned", "b.md"],
+      ["learned", "Final wording."],
+      ["changed", "a.md"],
+    ])
+    const reworded = day.items.find((i) => i.text === "Final wording.")
+    expect(reworded.commit).toBe("c10")
+    expect(reworded.previous).toBeUndefined()
+    expect(day).toMatchObject({ learned: 2, changed: 1, removed: 1 })
+  })
+
+  test("lists days newest first, leaving out a day that came to nothing", () => {
+    const fact = (at, kind, text) => ({ at, commit: String(at), kind, scope: "user", text, negative: false, dream: null })
+    const days = dailyActivity([
+      fact(new Date(2026, 11, 19, 9).getTime(), "learned", "A."),
+      fact(new Date(2026, 11, 20, 9).getTime(), "learned", "B."),
+      fact(new Date(2026, 11, 20, 10).getTime(), "removed", "B."),
+      fact(new Date(2026, 11, 21, 9).getTime(), "learned", "C."),
+    ])
+    expect(days.map((d) => d.day)).toEqual(["2026-12-21", "2026-12-19"])
+  })
+
+  test("starts the grid on the Monday that makes the current week its last", () => {
+    expect(activitySince(new Date(2026, 11, 23), 26)).toBe("2026-06-29")
+    expect(activitySince(new Date(2026, 11, 27), 26)).toBe("2026-06-29")
+    expect(activitySince(new Date(2026, 11, 21), 1)).toBe("2026-12-21")
+  })
+})
+
+describe("usage", () => {
+  test("the store's .gitignore gains only what it lacks", () => {
+    expect(withStoreIgnores(null)).toBe("*.tmp-*\n.dream/\n.usage/\n")
+    expect(withStoreIgnores("*.tmp-*\n.dream/")).toBe("*.tmp-*\n.dream/\n.usage/\n")
+    expect(withStoreIgnores("node_modules/\n*.tmp-*\n.dream/\n.usage/\n")).toBeNull()
+  })
+
+  test("a window of days reads the month files it spans", () => {
+    expect(usageFiles(new Date(2026, 10, 21).getTime(), new Date(2026, 11, 21).getTime())).toEqual(["2026-11.jsonl", "2026-12.jsonl"])
+    expect(usageFiles(new Date(2026, 11, 1).getTime(), new Date(2026, 11, 21).getTime())).toEqual(["2026-12.jsonl"])
+  })
+
+  test("reads the log's lines, skipping any it cannot", () => {
+    const text = '{"at":1,"how":"loaded","path":"global/a.md"}\nnot json\n{"at":2,"how":"other","path":"x"}\n\n{"at":3,"how":"read","path":"user/b.md"}\n'
+    expect(parseUsage(text)).toEqual([
+      { at: 1, how: "loaded", path: "global/a.md" },
+      { at: 3, how: "read", path: "user/b.md" },
+    ])
+  })
+
+  test("counts each topic's uses in the window, most used first, leaving out the unused", () => {
+    const topics = [
+      { scope: "global", file: "a.md", path: "global/a.md" },
+      { scope: "project", file: "b.md", path: "projects/app-1/b.md" },
+      { scope: "user", file: "c.md", path: "user/c.md" },
+    ]
+    const uses = [
+      { at: 5, how: "loaded", path: "global/a.md" },
+      { at: 6, how: "loaded", path: "projects/app-1/b.md" },
+      { at: 7, how: "read", path: "projects/app-1/b.md" },
+      { at: 1, how: "read", path: "user/c.md" },
+      { at: 8, how: "read", path: "projects/app-2/b.md" },
+    ]
+    expect(usageCounts(uses, topics, 5, 10)).toEqual([
+      { scope: "project", file: "b.md", loaded: 1, read: 1 },
+      { scope: "global", file: "a.md", loaded: 1, read: 0 },
+    ])
+  })
+
+  test("finds the topics a read carried, and not code that writes a reminder", () => {
+    const two = [
+      renderPathScoped({ scope: "global", file: "a.md", paths: ["src/**"], body: "A" }),
+      renderPathScoped({ scope: "project", file: "b.md", paths: ["**/*.ts", "docs/x (draft).md"], body: "B" }),
+    ].join("\n")
+    expect(injectedTopics(`1: file contents\n${two}`)).toEqual([
+      { scope: "global", file: "a.md" },
+      { scope: "project", file: "b.md" },
+    ])
+    expect(injectedTopics("return `<system-reminder>\\nMemory for ${paths} (${scope}/${file}):\\n`")).toEqual([])
+  })
 })

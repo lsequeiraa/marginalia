@@ -22,7 +22,7 @@ Symlinking the checkout into `~/.config/opencode/plugins/` works too, and is the
 
 ## The app window
 
-`gui/` is the `/memory` window of the desktop and web app: a GUI plugin in opencode's Psychoscript format, which the server hands to the app (`./gui-experimental` in `exports`, opencode 2.6.6 or later). The app cannot read files, so the window gets every row and detail from the server half through the `marginalia` RPC (`overview` and `detail` in `src/plugin.js`); the rows are built by `core.browseRows`, beside the terminal dialog's.
+`gui/` is the `/memory` window of the desktop and web app: a GUI plugin in opencode's Psychoscript format, which the server hands to the app (`./gui-experimental` in `exports`, opencode 2.6.6 or later). The app cannot read files, so the window gets every row and detail from the server half through the `marginalia` RPC (`overview`, `detail`, `insights`, `activity` and `search` in `src/plugin.js`); the rows are built by `core.browseRows`, beside the terminal dialog's.
 
 - Keep `gui/` to what the app loads. The server sends the folder's `.js`, `.json` and a few other kinds to each browser, and the trust prompt covers them, so a stray config file there would ship and change what users are asked to trust. That is why its type-check config is `tsconfig.gui.json` at the root: `bun run typecheck` checks `gui/` against the declarations `@opencode/plugin` ships for the app's runtime.
 - `gui/model.js` holds the logic with no host services (search, selection, markdown escaping), so `bun test` covers it. `init.js` keeps the state and calls the server; `view.js` draws it.

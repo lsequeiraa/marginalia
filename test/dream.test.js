@@ -42,6 +42,7 @@ import {
   sessionInfo,
   toolCalls,
   topicInjections,
+  topicUses,
 } from "../src/transcripts.js"
 
 const T0 = Date.parse("2026-11-01T00:00:00Z")
@@ -190,6 +191,37 @@ describe("transcripts", () => {
 
   test("counts topics loaded into read results, in rows of parts too", () => {
     expect(topicInjections(fixture(), T0).get("global/forgejo.md")).toBe(1)
+  })
+
+  test("lists each topic file that reached an agent, inline and in rows of parts, a slice at a time", async () => {
+    const db = fixture()
+    const reminders = [
+      core.renderPathScoped({ scope: "global", file: "forgejo.md", paths: ["src/**"], body: "# Forgejo" }),
+      core.renderPathScoped({ scope: "project", file: "solver.md", paths: ["src/**"], body: "Allocation." }),
+    ].join("\n")
+    const part = (ordinal, at, data) =>
+      db.prepare("INSERT INTO session_part VALUES (?, ?, ?, ?, ?, ?, ?, ?)").run("msg_r", "ses_p", ordinal, "tool", null, at, at, JSON.stringify(data))
+    const read = (content, status = "completed") => ({ type: "tool", name: "read", state: { status, input: { path: "src/a.js" }, content } })
+    part(0, T0 + 900, read([{ type: "text", text: "1: a" }, { type: "text", text: reminders }]))
+    // A string, as opencode recorded a result before 2.0.
+    part(1, T0 + 901, read(`1: b\n\n${reminders.split("\n</system-reminder>\n")[0]}\n</system-reminder>`))
+    part(2, T0 + 902, read([{ type: "text", text: reminders }], "error"))
+    // Code that writes a reminder is not one.
+    part(3, T0 + 903, read([{ type: "text", text: "return `<system-reminder>\\nMemory for ${p} (${scope}/${file}):\\n`" }]))
+    part(4, T0 + 904, { type: "tool", name: "memory_read", state: { status: "completed", input: { scope: "project" }, content: [] } })
+    part(5, T0 + 99_000, read([{ type: "text", text: reminders }]))
+    // A dream reading files to tidy them.
+    const tidy = { type: "tool", name: "memory_read", state: { status: "completed", input: { scope: "global", file: "forgejo.md" }, content: [] } }
+    db.prepare("INSERT INTO session_part VALUES (?, ?, ?, ?, ?, ?, ?, ?)").run("msg_d", "ses_dream", 0, "tool", null, T0 + 905, T0 + 905, JSON.stringify(tidy))
+    let pauses = 0
+    const uses = await topicUses(db, T0, T0 + 10_000, { slice: 2, pause: async () => void pauses++ })
+    expect(uses.map((u) => `${u.at - T0} ${u.session} ${u.how} ${u.scope}/${u.file}`)).toEqual([
+      "10 ses_a read global/forgejo.md",
+      "900 ses_p loaded global/forgejo.md",
+      "900 ses_p loaded project/solver.md",
+      "901 ses_p loaded global/forgejo.md",
+    ])
+    expect(pauses).toBeGreaterThan(2)
   })
 
   test("reads a database from before rows of parts", () => {

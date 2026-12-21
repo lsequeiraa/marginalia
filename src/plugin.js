@@ -69,6 +69,8 @@ export const Marginalia = async (ctx) => {
   // smaller problem than one written into the user's profile or a crash.
   const scopeOf = (s) => (s === "user" || s === "global" ? s : "project")
   const fileIn = (scope, file) => path.join(dirs[scopeOf(scope)], file)
+  // A file's place in the store, as git and the usage log name it.
+  const inStore = (p) => path.relative(MEM_DIR, p).split(path.sep).join("/")
 
   // ------------------------------------------------------------------- fs util
 
@@ -217,8 +219,8 @@ export const Marginalia = async (ctx) => {
           await mem("config", "user.email", "opencode@localhost")
           await mem("config", "user.name", "opencode")
         }
-        await writeAtomic(path.join(MEM_DIR, ".gitignore"), "*.tmp-*\n")
       }
+      await ignoreStoreState()
       await mem("add", "-A")
       await mem("commit", "-q", "-m", `memory: ${label}`)
     } catch {
@@ -233,6 +235,129 @@ export const Marginalia = async (ctx) => {
       commitTimer = null
       commitNow()
     }, COMMIT_DEBOUNCE_MS)
+  }
+
+  // A commit takes in whatever it finds, so the store's .gitignore has to name
+  // what stays out before any of it exists. Once a process is enough.
+  let ignoring = null
+  function ignoreStoreState() {
+    ignoring ??= (async () => {
+      const file = path.join(MEM_DIR, ".gitignore")
+      const next = core.withStoreIgnores(await read(file))
+      if (next != null) await writeAtomic(file, next)
+    })().catch(() => {
+      ignoring = null
+    })
+    return ignoring
+  }
+
+  // -------------------------------------------------------------------- usage
+
+  const USAGE = path.join(MEM_DIR, core.USAGE_DIR)
+  const USAGE_SINCE = path.join(USAGE, "since.json")
+  const DAY = 86_400_000
+
+  // appendFile opens the file O_APPEND, so lines from the servers and
+  // locations sharing a store land one after another.
+  async function logUse(how, scope, file) {
+    try {
+      await ignoreStoreState()
+      await fs.mkdir(USAGE, { recursive: true })
+      const at = Date.now()
+      await fs.appendFile(path.join(USAGE, core.usageFile(at)), `${JSON.stringify({ at, how, path: inStore(fileIn(scope, file)) })}\n`)
+    } catch {}
+  }
+
+  async function loggedUses(from, to) {
+    const uses = []
+    for (const file of core.usageFiles(from, to)) uses.push(...core.parseUsage(await read(path.join(USAGE, file))))
+    return uses
+  }
+
+  // The log starts when a plugin that keeps it first runs. Once per store, the
+  // uses opencode's database holds from the window before that go in too, so
+  // that the window has some to show from the start. since.json is created
+  // first, and only if it is not there yet, so one location does this; it says
+  // when usage is known from.
+  let backfilling = null
+  const backfill = () => (backfilling ??= backfillOnce().catch(() => {}))
+
+  async function backfillOnce() {
+    if ((await read(USAGE_SINCE)) != null) return
+    await ignoreStoreState()
+    await fs.mkdir(USAGE, { recursive: true })
+    const now = Date.now()
+    const from = now - core.USAGE_DAYS * DAY
+    const logged = await loggedUses(from, now)
+    const until = logged.reduce((first, u) => Math.min(first, u.at), now)
+    const { openDb, oldestSession, topicUses } = await import("./transcripts.js")
+    const db = await openDb()
+    const since = db ? Math.min(until, Math.max(from, oldestSession(db) ?? until)) : until
+    try {
+      await fs.writeFile(USAGE_SINCE, `${JSON.stringify({ since })}\n`, { flag: "wx" })
+      if (!db) return
+      // Only uses of files the store has go in. A project topic is known by
+      // its name alone: the one project that has a file of that name.
+      const has = new Set()
+      for (const scope of ["user", "global"]) for (const file of await fs.readdir(path.join(MEM_DIR, scope)).catch(() => [])) has.add(`${scope}/${file}`)
+      const projects = path.join(MEM_DIR, "projects")
+      const owners = new Map()
+      for (const key of await fs.readdir(projects).catch(() => []))
+        for (const file of await fs.readdir(path.join(projects, key)).catch(() => []))
+          owners.set(file, owners.has(file) ? null : `projects/${key}/${file}`)
+      const byFile = new Map()
+      for (const u of await topicUses(db, since, until)) {
+        const where = u.scope === "user" || u.scope === "global" ? (has.has(`${u.scope}/${u.file}`) ? `${u.scope}/${u.file}` : null) : owners.get(u.file)
+        if (!where) continue
+        const name = core.usageFile(u.at)
+        byFile.set(name, `${byFile.get(name) ?? ""}${JSON.stringify({ at: u.at, how: u.how, path: where })}\n`)
+      }
+      for (const [name, lines] of byFile) await fs.appendFile(path.join(USAGE, name), lines)
+    } finally {
+      db?.close()
+    }
+  }
+
+  // How often each topic file reached an agent lately, and over how many days
+  // that is known.
+  async function topicUsage(topics) {
+    await backfill()
+    const now = Date.now()
+    const from = now - core.USAGE_DAYS * DAY
+    const uses = await loggedUses(from, now)
+    let known = null
+    try {
+      known = JSON.parse((await read(USAGE_SINCE)) ?? "null")?.since ?? null
+    } catch {}
+    const since = Math.max(from, typeof known === "number" ? known : uses.reduce((first, u) => Math.min(first, u.at), now))
+    const reach = topics.map((t) => ({ scope: t.scope, file: t.file, path: inStore(fileIn(t.scope, t.file)) }))
+    return { days: Math.round((now - since) / DAY), topics: core.usageCounts(uses, reach, since, now) }
+  }
+
+  // ------------------------------------------------------------------ history
+
+  // What the store's history says was learned, over the activity grid's weeks.
+  // Git takes half a second to tell six months of it and the parse a fifth, so
+  // it is redone only once the store or the day has moved on.
+  const storeDirs = ["user", "global", inStore(dirs.project)]
+  let history = { key: null, value: null }
+
+  async function activity() {
+    const since = core.activitySince(new Date())
+    const key = `${await git(["rev-parse", "HEAD"], MEM_DIR)}:${since}`
+    if (history.key === key) return history.value
+    const log = (args, paths) =>
+      git(
+        ["-c", "core.quotePath=false", "log", `--since=${since} 00:00`, "--no-renames", "--no-color", `--format=${core.ACTIVITY_FORMAT}`, ...args, "--", ...paths],
+        MEM_DIR,
+      )
+    const [entryLog, topicLog] = await Promise.all([
+      log(["-p", "--unified=0"], storeDirs.map((d) => `${d}/MEMORY.md`)),
+      log(["--name-status"], storeDirs),
+    ])
+    const value = { since, days: core.dailyActivity(core.parseActivity(entryLog, topicLog)) }
+    history = { key, value }
+    return value
   }
 
   // ---------------------------------------------------------------- appending
@@ -299,12 +424,30 @@ export const Marginalia = async (ctx) => {
     return { userEntries, globalEntries, projectEntries, topics, relevant: await relevantTopics(topics), projectName, now: new Date() }
   }
 
-  const BROWSE_KINDS = ["entry", "topic", "help", "cost", "history", "version", "path"]
+  // The window's overview shows the cost and the history itself, and opens
+  // these from links rather than the list.
+  const WINDOW_LINKS = ["help", "version", "path"]
+  const BROWSE_KINDS = ["entry", "topic", ...WINDOW_LINKS]
+  // The overview's feed: this many of the latest days that saw a change.
+  const LATELY_DAYS = 7
+  const SEARCH_LIMIT = 20
   const object = { type: "object" }
+  const none = { type: "object", additionalProperties: false }
   const BROWSE_RPC = {
     id: "marginalia",
     methods: {
-      overview: { input: { type: "object", additionalProperties: false }, output: object },
+      overview: { input: none, output: object },
+      insights: { input: none, output: object },
+      // No `pattern` for the day: opencode 2.6.6 fails every call to a method
+      // whose schema has one ("Patterns may block validation and are disabled").
+      activity: {
+        input: { type: "object", properties: { day: { type: "string" } }, required: ["day"], additionalProperties: false },
+        output: object,
+      },
+      search: {
+        input: { type: "object", properties: { query: { type: "string" } }, required: ["query"], additionalProperties: false },
+        output: object,
+      },
       detail: {
         input: {
           type: "object",
@@ -327,13 +470,53 @@ export const Marginalia = async (ctx) => {
     async overview() {
       const shape = await browseShape()
       const { approxTokens } = core.renderBlock(shape)
+      const utilities = new Set(core.BROWSE_UTILITIES.map((u) => u.kind))
       // Topic bodies come one at a time through detail: the list only needs their names.
-      const rows = core.browseRows(shape).map((row) => {
-        if (row.kind !== "topic") return row
-        const { body, ...topic } = row.topic
-        return { ...row, topic }
-      })
-      return { project: projectName, summary: core.menuParts({ ...shape, approxTokens }), rows }
+      const rows = core
+        .browseRows(shape)
+        .filter((row) => !utilities.has(row.key))
+        .map((row) => {
+          if (row.kind !== "topic") return row
+          const { body, ...topic } = row.topic
+          return { ...row, topic }
+        })
+      const links = core.BROWSE_UTILITIES.filter((u) => WINDOW_LINKS.includes(u.kind)).map((u) => ({ key: u.kind, ...u }))
+      return { project: projectName, summary: core.menuParts({ ...shape, approxTokens }), rows, links }
+    },
+
+    // The window's overview: what memory costs each turn, what was learned
+    // lately and which topic files get used.
+    async insights() {
+      const shape = await browseShape()
+      const counts = {
+        user: shape.userEntries.length,
+        global: shape.globalEntries.length,
+        project: shape.projectEntries.length,
+        topics: shape.topics.length,
+      }
+      const { sections } = core.renderBlock(shape)
+      const entries = [...shape.userEntries, ...shape.globalEntries, ...shape.projectEntries]
+      const [{ since, days }, usage] = await Promise.all([activity(), topicUsage(shape.topics)])
+      return {
+        cost: { rows: core.costRows(core.costBreakdown(shape), projectName, counts, sections), footnote: core.COST_FOOTNOTE },
+        facts: { count: entries.length, conversations: new Set(entries.map((e) => e.session).filter(Boolean)).size },
+        activity: { since, today: core.localDay(Date.now()), days: days.map(({ items, ...counts }) => counts) },
+        lately: days.slice(0, LATELY_DAYS),
+        usage,
+      }
+    },
+
+    // One day of the activity grid, as the overview's feed shows it.
+    async activity(/** @type {any} */ input) {
+      const { days } = await activity()
+      return { day: days.find((d) => d.day === input.day) ?? { day: input.day, learned: 0, changed: 0, removed: 0, items: [] } }
+    },
+
+    // The topic files whose text has the words, for what the window's own
+    // search of names and descriptions cannot see.
+    async search(/** @type {any} */ input) {
+      const results = core.searchMemory(await listTopics(), input.query, { limit: SEARCH_LIMIT, perFile: 1 })
+      return { results: results.map((r) => ({ scope: r.scope, file: r.file, line: r.lines[0] ?? "", hits: r.hits })) }
     },
 
     async detail(/** @type {any} */ input) {
@@ -353,22 +536,6 @@ export const Marginalia = async (ctx) => {
         }
         case "help":
           return { text: core.HELP }
-        case "cost": {
-          const shape = await browseShape()
-          const counts = {
-            user: shape.userEntries.length,
-            global: shape.globalEntries.length,
-            project: shape.projectEntries.length,
-            topics: shape.topics.length,
-          }
-          const { sections } = core.renderBlock(shape)
-          return { rows: core.costRows(core.costBreakdown(shape), projectName, counts, sections), footnote: core.COST_FOOTNOTE }
-        }
-        case "history": {
-          const out = await git(["log", "--no-decorate", "--date=short", "--format=%ad %s", "-n", "30"], MEM_DIR)
-          const commits = (out ?? "").split("\n").filter(Boolean)
-          return { commits: commits.map((line) => ({ date: line.slice(0, 10), subject: line.slice(11) })) }
-        }
         case "version": {
           const { name, version } = await manifest()
           const latest = await latestVersion(name).catch(() => null)
@@ -416,10 +583,11 @@ export const Marginalia = async (ctx) => {
         },
         required: ["scope"],
       },
-      async execute(args) {
+      async execute(args, ctx) {
         const file = safeName(args.file)
         const content = await read(fileIn(args.scope, file))
         if (content == null) return { content: `No such memory file: ${scopeOf(args.scope)}/${file}` }
+        if (file !== "MEMORY.md" && ctx?.agent !== core.DREAM_AGENT) await logUse("read", args.scope, file)
         return { content }
       },
     },
@@ -704,16 +872,17 @@ export const Marginalia = async (ctx) => {
         const candidates = rel && !rel.startsWith("..") && !path.isAbsolute(rel) ? [rel, absolute] : [absolute]
 
         const seen = injected.get(event.sessionID) ?? new Set()
-        const additions = []
+        const loaded = []
         for (const t of await listTopics()) {
           const id = `${t.scope}/${t.file}`
           if (seen.has(id) || !core.matchesPaths(candidates, t.paths, { home: os.homedir() })) continue
           seen.add(id)
-          additions.push(core.renderPathScoped({ scope: t.scope, file: t.file, paths: t.paths, body: t.body }))
+          loaded.push(t)
         }
-        if (!additions.length) return
+        if (!loaded.length) return
         injected.set(event.sessionID, seen)
-        const text = additions.join("\n")
+        for (const t of loaded) await logUse("loaded", t.scope, t.file)
+        const text = loaded.map((t) => core.renderPathScoped({ scope: t.scope, file: t.file, paths: t.paths, body: t.body })).join("\n")
         // Result fields are readonly, so replace the object rather than mutate it.
         event.result = {
           ...event.result,
