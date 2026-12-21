@@ -683,10 +683,14 @@ export const Marginalia = async (ctx) => {
         if (file === "MEMORY.md")
           return { content: "REJECTED: use memory_append or memory_edit for the MEMORY.md index." }
         const body = String(args.content).trimEnd() + "\n"
-        await writeAtomic(fileIn(args.scope, file), core.serializeFrontmatter({ description: args.description, paths: args.paths }, body))
+        const target = fileIn(args.scope, file)
+        const where = `${scopeOf(args.scope)}/${file}`
+        // Said either way, so a write meant to create a file cannot replace one unnoticed.
+        const before = await read(target)
+        await writeAtomic(target, core.serializeFrontmatter({ description: args.description, paths: args.paths }, body))
         invalidate()
-        scheduleCommit(`${scopeOf(args.scope)}/${file}`)
-        const parts = [`Wrote ${scopeOf(args.scope)}/${file}.`]
+        scheduleCommit(where)
+        const parts = [before == null ? `Created ${where}.` : `Replaced ${where}, which held ${Buffer.byteLength(before, "utf8")} bytes.`]
         if (args.paths?.length) {
           parts.push(`Auto-loads for: ${args.paths.join(", ")}`)
           const dead = core.deadGlobs(args.paths, await trackedFiles(), { root: toplevel, home: os.homedir() })

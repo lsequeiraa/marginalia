@@ -322,6 +322,14 @@ describe("memory_write / memory_read", () => {
     await fs.rm(path.join(WORK, "src"), { recursive: true, force: true })
   })
 
+  test("says whether it created the file or replaced one", async () => {
+    expect(await call("memory_write", { scope: "global", file: "forge.md", content: "First text." })).toStartWith("Created global/forge.md.")
+    const size = Buffer.byteLength(await readMem("global", "forge.md"), "utf8")
+    expect(await call("memory_write", { scope: "global", file: "forge.md", content: "Second text." })).toStartWith(
+      `Replaced global/forge.md, which held ${size} bytes.`,
+    )
+  })
+
   test("refuses to clobber the index", async () => {
     expect(await call("memory_write", { scope: "project", file: "MEMORY.md", content: "x" })).toStartWith("REJECTED")
   })
