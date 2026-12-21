@@ -18,7 +18,7 @@ Point opencode at the working copy. Use the **directory**, which picks up both h
 
 A directory whose `package.json` names the package and maps `exports` resolves through those exports, exactly as a published install does, so the checkout needs no entry files of its own.
 
-Symlinking the checkout into `~/.config/opencode/plugins/` works too, and is the tidier option for local development, because CLI plugins are discovered as directories there. Do not do both, or it loads twice. Local plugins are keyed by mtime, so editing a file is enough to reload the CLI half, and the server watches every file the server half imports, so that half reloads without a restart too. A change under `gui/` reaches the app the next time it loads, and each browser asks again whether to trust the plugin.
+Symlinking the checkout into `~/.config/opencode/plugins/` works too, and is the tidier option for local development, because CLI plugins are discovered as directories there. Do not do both, or it loads twice. Local plugins are keyed by mtime, so editing a file is enough to reload the CLI half, and the server watches every file the server half imports, so that half reloads without a restart too. A change under `gui/` reaches the app the next time it loads, and each browser asks again whether to trust the plugin. A change to `exports` in `package.json` needs a restart (`opencode service restart`): Bun keeps the first `package.json` it resolved for as long as the server runs, so a new export stays unfound until then.
 
 ## The app window
 
