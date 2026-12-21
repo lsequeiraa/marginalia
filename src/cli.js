@@ -41,7 +41,7 @@ async function inspect() {
   const out = []
   out.push(`storage   ${MEM_DIR}`)
   out.push(`project   ${path.basename(repoRoot)}  (${repoRoot})`)
-  out.push(`injected  ${kb(block.bytes)} ≈${block.approxTokens} tokens${block.truncated ? "  [TRUNCATED — prune]" : ""}`)
+  out.push(`injected  ${kb(block.bytes)} ≈${block.approxTokens} tokens${block.truncated ? "  [TRUNCATED: prune]" : ""}`)
   out.push("")
 
   for (const { label, s } of [
@@ -90,7 +90,7 @@ async function why(query) {
     out.push(`${m.negative ? "✗" : "·"} ${m.text}`)
     out.push(`  ${m.scope}${m.date ? `  learned ${m.date}` : ""}${m.agent ? `  by ${m.agent}` : ""}`)
     if (!m.session) {
-      out.push("  (no source session recorded — added by hand or before provenance)")
+      out.push("  (no source session recorded: added by hand or before provenance)")
     } else if (!db) {
       out.push(`  session ${m.session} (database unavailable)`)
     } else {
@@ -250,5 +250,5 @@ if (cmd === "dream") {
     version: () => version(),
     path: () => MEM_DIR,
   }[cmd]
-  console.log(run ? await run() : `unknown command "${cmd}" — use inspect | why <text> | log [n] | version | path | dream`)
+  console.log(run ? await run() : `unknown command "${cmd}"; use inspect | why <text> | log [n] | version | path | dream`)
 }

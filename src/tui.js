@@ -147,7 +147,7 @@ function showTopic(ctx, topic) {
   const body = topic.body.trim()
   const shown =
     Buffer.byteLength(body, "utf8") > limit
-      ? `${body.slice(0, limit)}\n\n… truncated — open ${path.join(memDir(), topic.scope, topic.file)}`
+      ? `${body.slice(0, limit)}\n\n… truncated; open ${path.join(memDir(), topic.scope, topic.file)}`
       : body
   const head = topic.paths.length ? `auto-loads for ${topic.paths.join(", ")}\n\n` : ""
   return alert(ctx, `${topic.scope}/${topic.file}`, head + shown)
@@ -186,7 +186,7 @@ async function showVersion(ctx) {
 }
 
 function showPath(ctx) {
-  return alert(ctx, "Storage", `${memDir()}\n\nPlain markdown in a git repo. Safe to read, edit or delete by hand.`)
+  return alert(ctx, "Storage", `${memDir()}\n\n${core.STORAGE_NOTE}`)
 }
 
 /** @param {import("@opencode/plugin/tui").Plugin.Context} ctx */

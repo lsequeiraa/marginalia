@@ -2,9 +2,11 @@ import { describe, expect, test } from "bun:test"
 import {
   HELP,
   LIMITS,
+  browseRows,
   buildOptions,
   checkIndexLimits,
   costBreakdown,
+  costRows,
   daysBetween,
   dropEmptyEntries,
   entriesOf,
@@ -17,12 +19,14 @@ import {
   isStale,
   lintEntry,
   matchesPaths,
+  menuParts,
   menuTitle,
   orderTopics,
   parseEntry,
   parseFrontmatter,
   parseMemoryFile,
   projectKey,
+  provenanceNote,
   relevantTopics,
   renderBlock,
   renderPathScoped,
@@ -33,6 +37,7 @@ import {
   similarity,
   tokenize,
   visibilityNote,
+  wrap,
 } from "../src/core.js"
 
 describe("projectKey", () => {
@@ -631,6 +636,95 @@ describe("renderPathScoped", () => {
   })
 })
 
+describe("browseRows (what both memory browsers list)", () => {
+  const now = new Date("2026-07-27T00:00:00Z")
+  const shape = {
+    userEntries: [{ text: "Prefers surgical diffs.", date: "2020-01-01", negative: false }],
+    globalEntries: [{ text: "Forgejo cannot resolve review threads.", date: "2020-01-01", negative: false }],
+    projectEntries: [
+      { text: "Same fact.", date: "2026-07-02", negative: false },
+      { text: "Same fact.", date: "2026-07-02", negative: false },
+    ],
+    topics: [{ scope: "global", file: "forge.md", bytes: 10, description: "", paths: [] }],
+    projectName: "endfield-calc",
+    now,
+  }
+
+  test("orders the scopes, then topics, then the utility rows, each under its group", () => {
+    expect(browseRows(shape).map((r) => [r.kind, r.group])).toEqual([
+      ["entry", "About you"],
+      ["entry", "Across projects"],
+      ["entry", "endfield-calc"],
+      ["entry", "endfield-calc"],
+      ["topic", "Topic files"],
+      ["help", "Marginalia"],
+      ["cost", "Marginalia"],
+      ["history", "Marginalia"],
+      ["version", "Marginalia"],
+      ["path", "Marginalia"],
+    ])
+  })
+
+  test("gives every row its own key, duplicates included", () => {
+    const keys = browseRows(shape).map((r) => r.key)
+    expect(new Set(keys).size).toBe(keys.length)
+    expect(keys.slice(0, 5)).toEqual(["user/0", "global/0", "project/0", "project/1", "topic/global/forge.md"])
+  })
+
+  test("decides staleness by scope, never for the profile", () => {
+    const rows = browseRows(shape)
+    expect(rows.find((r) => r.scope === "user").stale).toBe(false)
+    expect(rows.find((r) => r.scope === "global").stale).toBe(true)
+  })
+
+  test("leads an empty store with the getting-started row", () => {
+    const rows = browseRows({ now })
+    expect(rows[0]).toMatchObject({ key: "start", kind: "help", title: "No memory recorded yet" })
+    expect(rows).toHaveLength(6)
+  })
+})
+
+describe("menuParts", () => {
+  test("is what menuTitle joins", () => {
+    const shape = { globalEntries: [{}], topics: [{}, {}], approxTokens: 7 }
+    expect(menuParts(shape)).toEqual(["1 entry", "2 topics", "≈7 tokens of context"])
+    expect(menuTitle(shape)).toBe(`Memory   ${menuParts(shape).join("  ·  ")}`)
+  })
+})
+
+describe("wrap", () => {
+  test("breaks at the last space that fits", () => {
+    expect(wrap("aaa bbb ccc", 7)).toBe("aaa bbb\nccc")
+  })
+  test("keeps indented lines and short lines as they are", () => {
+    expect(wrap("    an indented example longer than the width\nshort", 10)).toBe("    an indented example longer than the width\nshort")
+  })
+  test("leaves a word longer than the width on a line of its own", () => {
+    expect(wrap("a abcdefghij b", 5)).toBe("a\nabcdefghij\nb")
+  })
+})
+
+describe("costRows", () => {
+  const now = new Date("2026-07-27T00:00:00Z")
+  test("lists each part, the total last, with the same notes formatCost prints", () => {
+    const breakdown = costBreakdown({ now })
+    const rows = costRows(breakdown, "endfield-calc", { project: 1 })
+    expect(rows.map((r) => r.label)).toEqual(["protocol", "about you", "across projects", "endfield-calc", "topic index", "wrapper", "total"])
+    expect(rows.at(-1).tokens).toBe(breakdown.total)
+    expect(rows[3].note).toBe("1 entry")
+    const printed = formatCost(breakdown, "endfield-calc", { project: 1 }).replace(/\s+/g, " ")
+    for (const r of rows) expect(printed).toContain(r.note)
+  })
+})
+
+describe("provenanceNote", () => {
+  test("explains a missing or lost session, and is silent when there is one", () => {
+    expect(provenanceNote({ session: null }, null)).toContain("No source session recorded")
+    expect(provenanceNote({ session: "ses_x" }, null)).toBe("Session ses_x is no longer in the database.")
+    expect(provenanceNote({ session: "ses_x" }, { title: "t" })).toBe(null)
+  })
+})
+
 describe("buildOptions (the /memory modal)", () => {
   const now = new Date("2026-07-27T00:00:00Z")
   const base = {
@@ -734,7 +828,7 @@ describe("buildOptions (the /memory modal)", () => {
 
   test("the empty-state row explains itself without unmarked placeholders", () => {
     const { description } = buildOptions({ projectName: "empty", now })[0]
-    expect(description).toBe("Fills automatically — or type # to add one yourself")
+    expect(description).toBe("Fills automatically, or type # to add one yourself")
     expect(description).not.toContain("#your") // read as a literal token and meant nothing
     expect(description.length).toBeLessThan(60) // renders inline, must not truncate mid-word
   })

@@ -12,6 +12,7 @@ import path from "node:path"
 import { execFile } from "node:child_process"
 import { promisify } from "node:util"
 import * as core from "./core.js"
+import { latestVersion, manifest } from "./store.js"
 
 const MEM_DIR = process.env.MARGINALIA_DIR || path.join(os.homedir(), ".local/share/marginalia")
 const SCOPES = ["user", "global", "project"]
@@ -282,6 +283,107 @@ export const Marginalia = async (ctx) => {
     return parts.join("\n")
   }
 
+  // ------------------------------------------------------- the memory window
+
+  // The memory window (gui/) runs in the app, which cannot read these files,
+  // so it asks here, by RPC, for what the TUI's /memory reads for itself: every
+  // entry of each index, not only what loads, so the three agree.
+  async function browseShape() {
+    const entries = async (scope) => core.entriesOf(core.parseMemoryFile((await read(fileIn(scope, "MEMORY.md"))) ?? ""))
+    const [userEntries, globalEntries, projectEntries, topics] = await Promise.all([
+      entries("user"),
+      entries("global"),
+      entries("project"),
+      listTopics(),
+    ])
+    return { userEntries, globalEntries, projectEntries, topics, relevant: await relevantTopics(topics), projectName, now: new Date() }
+  }
+
+  const BROWSE_KINDS = ["entry", "topic", "help", "cost", "history", "version", "path"]
+  const object = { type: "object" }
+  const BROWSE_RPC = {
+    id: "marginalia",
+    methods: {
+      overview: { input: { type: "object", additionalProperties: false }, output: object },
+      detail: {
+        input: {
+          type: "object",
+          properties: {
+            kind: { type: "string", enum: BROWSE_KINDS },
+            scope: { type: "string", enum: SCOPES },
+            file: { type: "string" },
+            session: { type: "string" },
+          },
+          required: ["kind"],
+          additionalProperties: false,
+        },
+        output: object,
+      },
+    },
+    events: {},
+  }
+
+  const browse = {
+    async overview() {
+      const shape = await browseShape()
+      const { approxTokens } = core.renderBlock(shape)
+      // Topic bodies come one at a time through detail: the list only needs their names.
+      const rows = core.browseRows(shape).map((row) => {
+        if (row.kind !== "topic") return row
+        const { body, ...topic } = row.topic
+        return { ...row, topic }
+      })
+      return { project: projectName, summary: core.menuParts({ ...shape, approxTokens }), rows }
+    },
+
+    async detail(/** @type {any} */ input) {
+      switch (input.kind) {
+        case "entry": {
+          let session = null
+          // As in the TUI: a lost link only costs the conversation reference.
+          if (input.session) {
+            try {
+              const s = await ctx.session.get({ sessionID: input.session })
+              if (s) session = { title: s.title, created: s.time?.created, directory: s.location?.directory }
+            } catch {
+              session = null
+            }
+          }
+          return { session, note: core.provenanceNote({ session: input.session }, session) }
+        }
+        case "topic": {
+          const topic = (await listTopics()).find((t) => t.scope === scopeOf(input.scope) && t.file === input.file)
+          return { body: topic ? topic.body : null }
+        }
+        case "help":
+          return { text: core.HELP }
+        case "cost": {
+          const shape = await browseShape()
+          const counts = {
+            user: shape.userEntries.length,
+            global: shape.globalEntries.length,
+            project: shape.projectEntries.length,
+            topics: shape.topics.length,
+          }
+          const { sections } = core.renderBlock(shape)
+          return { rows: core.costRows(core.costBreakdown(shape), projectName, counts, sections), footnote: core.COST_FOOTNOTE }
+        }
+        case "history": {
+          const out = await git(["log", "--no-decorate", "--date=short", "--format=%ad %s", "-n", "30"], MEM_DIR)
+          const commits = (out ?? "").split("\n").filter(Boolean)
+          return { commits: commits.map((line) => ({ date: line.slice(0, 10), subject: line.slice(11) })) }
+        }
+        case "version": {
+          const { name, version } = await manifest()
+          const latest = await latestVersion(name).catch(() => null)
+          return { name, version, latest }
+        }
+        case "path":
+          return { path: MEM_DIR, note: core.STORAGE_NOTE }
+      }
+    },
+  }
+
   // -------------------------------------------------------------------- tools
 
   // v2 takes plain JSON Schema for `input`, so the zod dependency is gone.
@@ -505,8 +607,9 @@ export const Marginalia = async (ctx) => {
   // `/memory version` in the TUI half still checks npm on demand.
 
   // /memory is a real modal registered by the TUI half of this package
-  // (src/tui.js), not a prompt command. Registering both would put two identical
-  // rows in the slash popup with different behaviour depending on which you pick.
+  // (src/tui.js) and by its window in the app (gui/), not a prompt command.
+  // Registering one here too would put two identical rows in the slash popup
+  // with different behaviour depending on which you pick.
 
   // Every registration returns a handle with dispose(); collect them so a
   // reload tears the old generation down instead of leaving hooks bound to a
@@ -669,6 +772,10 @@ export const Marginalia = async (ctx) => {
       } catch {}
     }),
   )
+
+  // The plugin runs once per location, so the `directory` the window calls
+  // with decides which project's memory it gets.
+  await register(ctx.rpc.register(BROWSE_RPC, browse))
 
   // Compaction re-renders the block and re-arms path-scoped injection, matching
   // how opencode lets compacted parts be re-surfaced.

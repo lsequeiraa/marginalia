@@ -52,8 +52,15 @@ function harness() {
   }
 
   const agents = new Map()
+  const rpcs = {}
   const context = {
     location: { directory: WORK },
+    rpc: {
+      register: async (definition, handlers) => {
+        rpcs[definition.id] = { definition, handlers }
+        return reg(`rpc.${definition.id}`)
+      },
+    },
     agent: {
       transform: async (fn) => {
         fn({
@@ -70,7 +77,14 @@ function harness() {
       transform: async (fn) => (fn({ add: (t) => void (tools[t.name] = t) }), reg("tool.transform")),
       hook: async (name, fn) => ((toolHooks[name] ??= []).push(fn), reg(`tool.${name}`)),
     },
-    session: { hook: async (name, fn) => ((session[name] ??= []).push(fn), reg(`session.${name}`)) },
+    session: {
+      hook: async (name, fn) => ((session[name] ??= []).push(fn), reg(`session.${name}`)),
+      // The v2 client resolves to the SessionInfo itself, with the folder on `location`.
+      get: async ({ sessionID }) => {
+        if (sessionID !== "ses_test01") throw new Error(`Session not found: ${sessionID}`)
+        return { id: sessionID, title: "Set up CI", time: { created: 1785189721601 }, location: { directory: WORK } }
+      },
+    },
     event: {
       subscribe: ({ signal } = {}) => {
         signal?.addEventListener("abort", () => {
@@ -94,6 +108,7 @@ function harness() {
   const adapter = {
     tool: tools,
     agents,
+    rpcs,
     registered,
     disposed,
 
@@ -820,6 +835,102 @@ describe("the dream agent", () => {
   })
 })
 
+describe("the memory window's calls", () => {
+  const rpc = () => hooks.rpcs.marginalia
+  const overview = () => rpc().handlers.overview({}, {})
+  const detail = (input) => rpc().handlers.detail(input, {})
+
+  test("are registered as the marginalia RPC, with a schema admitting each kind detail answers", () => {
+    const { definition } = rpc()
+    expect(definition.id).toBe("marginalia")
+    expect(Object.keys(definition.methods).sort()).toEqual(["detail", "overview"])
+    expect(definition.methods.detail.input.properties.kind.enum).toEqual(["entry", "topic", "help", "cost", "history", "version", "path"])
+  })
+
+  test("overview lists every entry and topic of this location, grouped, with the summary", async () => {
+    await call("memory_append", { scope: "project", entry: "Test with `bun vitest run`." })
+    await call("memory_append", { scope: "user", entry: "Prefers surgical diffs over refactors." })
+    await call("memory_write", { scope: "project", file: "solver.md", content: "Allocation is the bottleneck.", paths: ["src/**"], description: "Profiling" })
+    const out = await overview()
+    expect(out.project).toBe(path.basename(WORK))
+    expect(out.summary).toEqual(["2 entries", "1 topic", expect.stringMatching(/^≈\d+ tokens of context$/)])
+    const entry = out.rows.find((r) => r.kind === "entry" && r.scope === "project")
+    expect(entry).toMatchObject({ group: path.basename(WORK), stale: false, entry: { text: "Test with `bun vitest run`.", session: "ses_test01" } })
+    expect(out.rows.find((r) => r.scope === "user").group).toBe("About you")
+    const topic = out.rows.find((r) => r.kind === "topic")
+    expect(topic.topic).toMatchObject({ scope: "project", file: "solver.md", paths: ["src/**"] })
+    expect(topic.topic.body).toBeUndefined() // bodies come through detail, one at a time
+    expect(out.rows.at(-1).kind).toBe("path")
+    expect(new Set(out.rows.map((r) => r.key)).size).toBe(out.rows.length)
+  })
+
+  test("overview shows entries past the index's load limit, as the TUI does", async () => {
+    const lines = Array.from({ length: core.LIMITS.indexLines + 10 }, (_, i) => `- Fact number ${i}. <!-- 2026-07-01 -->`)
+    await fs.mkdir(projectDir, { recursive: true })
+    await fs.writeFile(path.join(projectDir, "MEMORY.md"), `# Memory\n${lines.join("\n")}\n`)
+    const rows = (await overview()).rows.filter((r) => r.kind === "entry")
+    expect(rows).toHaveLength(lines.length)
+  })
+
+  test("overview on an empty store offers the getting-started row", async () => {
+    const out = await overview()
+    expect(out.summary[0]).toBe("0 entries")
+    expect(out.rows[0]).toMatchObject({ key: "start", kind: "help", group: "Getting started" })
+  })
+
+  test("an entry's detail resolves its session, or says why it cannot", async () => {
+    expect(await detail({ kind: "entry", session: "ses_test01" })).toEqual({
+      session: { title: "Set up CI", created: 1785189721601, directory: WORK },
+      note: null,
+    })
+    const gone = await detail({ kind: "entry", session: "ses_gone" })
+    expect(gone.session).toBe(null)
+    expect(gone.note).toContain("no longer in the database")
+    expect((await detail({ kind: "entry" })).note).toContain("No source session recorded")
+  })
+
+  test("a topic's detail is its body, or null once the file is gone", async () => {
+    await call("memory_write", { scope: "global", file: "forge.md", content: "No resolve API.", description: "Forge" })
+    expect(await detail({ kind: "topic", scope: "global", file: "forge.md" })).toEqual({ body: "No resolve API.\n" })
+    expect(await detail({ kind: "topic", scope: "global", file: "missing.md" })).toEqual({ body: null })
+  })
+
+  test("the cost detail totals to the overview's token count", async () => {
+    await call("memory_append", { scope: "project", entry: "A durable fact." })
+    const { rows, footnote } = await detail({ kind: "cost" })
+    expect(rows.at(-1).label).toBe("total")
+    expect(`≈${rows.at(-1).tokens} tokens of context`).toBe((await overview()).summary.at(-1))
+    expect(rows.find((r) => r.label === path.basename(WORK)).note).toBe("1 entry")
+    expect(footnote).toContain("not counted")
+  })
+
+  test("history lists the store's commits, newest first", async () => {
+    expect(await detail({ kind: "history" })).toEqual({ commits: [] })
+    await call("memory_append", { scope: "project", entry: "A durable fact." })
+    await hooks.dispose() // commits what is pending
+    const { commits } = await detail({ kind: "history" })
+    expect(commits).toHaveLength(1)
+    expect(commits[0].date).toMatch(/^\d{4}-\d{2}-\d{2}$/)
+    expect(commits[0].subject).toBe("memory: project/MEMORY.md")
+  })
+
+  test("help, version and storage answer from what the TUI shows", async () => {
+    expect((await detail({ kind: "help" })).text).toBe(core.HELP)
+    expect(await detail({ kind: "path" })).toEqual({ path: MEM, note: core.STORAGE_NOTE })
+    const realFetch = globalThis.fetch
+    globalThis.fetch = /** @type {any} */ (async () => new Response(JSON.stringify({ version: "9.9.9" })))
+    try {
+      expect(await detail({ kind: "version" })).toMatchObject({ name: "opencode-marginalia", latest: "9.9.9" })
+      globalThis.fetch = /** @type {any} */ (async () => {
+        throw new Error("offline")
+      })
+      expect((await detail({ kind: "version" })).latest).toBe(null)
+    } finally {
+      globalThis.fetch = realFetch
+    }
+  })
+})
+
 describe("git backing", () => {
   test("disposes every registration it made", async () => {
     expect(hooks.registered).toEqual([
@@ -830,6 +941,7 @@ describe("git backing", () => {
       "tool.execute.before",
       "tool.execute.after",
       "session.prompt",
+      "rpc.marginalia",
     ])
     await hooks.dispose()
     // Reversed: teardown mirrors setup order.

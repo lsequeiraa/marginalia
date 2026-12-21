@@ -47,18 +47,18 @@ const LINT_RULES = [
   {
     rule: "too-long",
     test: (t) => t.length > LIMITS.entryChars,
-    message: `Over ${LIMITS.entryChars} chars. The index is one line per fact — put detail in a topic file with memory_write.`,
+    message: `Over ${LIMITS.entryChars} chars. The index is one line per fact: put detail in a topic file with memory_write.`,
   },
   {
     rule: "commit-sha",
     // Hex run of 7-40 that contains a digit, so English words like "defaced" pass.
     test: /\b(?=[0-9a-f]{7,40}\b)(?=[0-9a-f]*[0-9])[0-9a-f]{7,40}\b/,
-    message: "Contains a commit SHA. SHAs go stale immediately — describe the change, not the commit.",
+    message: "Contains a commit SHA. SHAs go stale immediately: describe the change, not the commit.",
   },
   {
     rule: "file-line",
     test: /\b[\w./-]+\.(ts|tsx|js|jsx|mjs|cjs|py|go|rs|java|rb|c|h|cpp|hpp|cs|php|swift|kt|sh|md|json|yaml|yml|toml|vue|svelte):\d+/i,
-    message: "Contains a file:line reference. Line numbers move — name the function or module instead.",
+    message: "Contains a file:line reference. Line numbers move: name the function or module instead.",
   },
   {
     rule: "transient",
@@ -388,9 +388,12 @@ memory_edit instead of adding another. Do not mention memory operations unless
 asked.`
 
 // The only in-product explanation of how capture works, so it has to carry its
-// weight. Hard-wrapped at ~72 columns: DialogAlert renders into a single text
-// node, and controlling the breaks here beats trusting it to reflow well.
-export const HELP = `Memory fills itself. As I work I record durable facts — build and test
+// weight. Hard-wrapped at ~72 columns: the TUI's DialogAlert renders into a
+// single text node, and controlling the breaks here beats trusting it to
+// reflow well. The memory window renders it as markdown, where the breaks fold
+// back into paragraphs, so no line may start with "# " (a heading) and the
+// examples keep their four-space indent (a code block).
+export const HELP = `Memory fills itself. As I work I record durable facts: build and test
 commands, conventions, gotchas, approaches that turned out not to work,
 and how you prefer to be worked with. You do not have to do anything.
 
@@ -400,17 +403,16 @@ To save something yourself, start a message with #:
     #global Forgejo has no API for resolving a review thread
     #me I prefer surgical diffs over refactors
 
-# saves a fact about this repository. #global saves knowledge that
-outlives it — other people's APIs, hosts, tools. #me saves a fact about
-you, and shapes how every agent works from then on.
+A bare # saves a fact about this repository. #global saves knowledge
+that outlives it, such as other people's APIs, hosts and tools.
+#me saves a fact about you, which shapes how every agent works.
 
 Detail goes into topic files that load only when you open the code they
 describe, so they cost nothing until they are relevant.
 
-Entries older than 90 days are marked unverified, so I revalidate them
-instead of trusting them blindly — except facts about you, which never
-expire. Everything is plain markdown you can edit or delete — see
-Storage folder.`
+Entries older than ${LIMITS.staleDays} days are marked unverified, so I revalidate them
+instead of trusting them blindly. Facts about you never expire.
+Everything is plain markdown you can edit or delete; see Storage folder.`
 
 // --------------------------------------------------------------- block render
 
@@ -1328,68 +1330,121 @@ export function formatSearch(results, query, terms = tokenize(query).length) {
   return out.join("\n")
 }
 
-// ------------------------------------------------------------- TUI dialog data
+// ------------------------------------------------------------- memory browser
 
-// Pure: builds the option list for the /memory modal. Kept here rather than in
-// the TUI plugin so grouping, labels and staleness markers stay unit-tested;
-// src/tui.js is then only API wiring.
-export function buildOptions({
+// Pure: what the memory browser lists, in order. The TUI's /memory select and
+// the app's memory window (gui/) both draw these rows, so grouping, labels and
+// staleness are decided once, here. `key` names a row across reloads.
+export const BROWSE_UTILITIES = [
+  { kind: "help", title: "How memory works", description: "Capturing facts, and what # does" },
+  { kind: "cost", title: "Context cost", description: "What this costs you every turn" },
+  { kind: "history", title: "History", description: "What has been learned, in order" },
+  { kind: "version", title: "Version", description: "Installed vs latest on npm" },
+  { kind: "path", title: "Storage folder", description: "Where these files live on disk" },
+]
+
+export function browseRows({
   userEntries = [],
   globalEntries = [],
   projectEntries = [],
   topics = [],
   projectName = "project",
   now = new Date(),
-  width = 72,
   limits = LIMITS,
 } = {}) {
+  const rows = []
+  const entries = (list, scope, group) =>
+    list.forEach((entry, i) =>
+      rows.push({ key: `${scope}/${i}`, kind: "entry", group, scope, entry, stale: isStale(entry, now, staleDaysFor(scope, limits)) }),
+    )
+  entries(userEntries, "user", "About you")
+  entries(globalEntries, "global", "Across projects")
+  entries(projectEntries, "project", projectName)
+  for (const topic of topics) rows.push({ key: `topic/${topic.scope}/${topic.file}`, kind: "topic", group: "Topic files", topic })
+
+  if (!rows.length)
+    rows.push({
+      key: "start",
+      kind: "help",
+      group: "Getting started",
+      title: "No memory recorded yet",
+      // Leads with the part that matters to someone seeing this for the first
+      // time: they do not have to do anything. No unmarked placeholders.
+      description: "Fills automatically, or type # to add one yourself",
+    })
+  for (const u of BROWSE_UTILITIES) rows.push({ key: u.kind, group: "Marginalia", ...u })
+  return rows
+}
+
+// Pure: the browser's summary, as parts each UI joins its own way. Reports
+// entries and context cost separately, because "1.3KB" next to "no memory
+// recorded yet" reads as a contradiction: almost all of that weight is the
+// protocol, not anything the user stored.
+export function menuParts({ userEntries = [], globalEntries = [], projectEntries = [], topics = [], approxTokens = 0 } = {}) {
+  const entries = userEntries.length + globalEntries.length + projectEntries.length
+  const parts = [`${entries} ${entries === 1 ? "entry" : "entries"}`]
+  if (topics.length) parts.push(`${topics.length} ${topics.length === 1 ? "topic" : "topics"}`)
+  parts.push(`≈${approxTokens} tokens of context`)
+  return parts
+}
+
+export const STORAGE_NOTE = "Plain markdown in a git repo. Safe to read, edit or delete by hand."
+
+// Greedy word wrap for the TUI's alerts, which render one text node each and
+// do not reflow. Lines that start with a space are kept as they are.
+export function wrap(text, width) {
+  const out = []
+  for (const line of String(text).split("\n")) {
+    if (line.length <= width || /^\s/.test(line)) {
+      out.push(line)
+      continue
+    }
+    let current = ""
+    for (const word of line.split(" ")) {
+      if (current && current.length + 1 + word.length > width) {
+        out.push(current)
+        current = word
+      } else current = current ? `${current} ${word}` : word
+    }
+    out.push(current)
+  }
+  return out.join("\n")
+}
+
+// ------------------------------------------------------------- TUI dialog data
+
+// Pure: the option list for the TUI's /memory select, from browseRows.
+// src/tui.js is then only API wiring.
+/** @param {Parameters<typeof browseRows>[0] & { width?: number }} [options] */
+export function buildOptions({ width = 72, ...shape } = {}) {
   // The public option type has no titleWidth/truncateTitle, so long entries must
   // be clipped here or they overflow the dialog.
   const clip = (s) => (s.length > width ? s.slice(0, width - 1).trimEnd() + "…" : s)
   const size = (n) => (n >= 1024 ? `${(n / 1024).toFixed(1)}KB` : `${n}B`)
-  const entryOption = (entry, scope, category) => ({
-    title: clip(`${entry.negative ? "✗" : "·"} ${entry.text}`),
-    // Only staleness goes inline; the date sits in the footer column. That makes
-    // an unverified fact the one thing that stands out in the list.
-    description: isStale(entry, now, staleDaysFor(scope, limits)) ? `unverified since ${entry.date.slice(0, 7)}` : undefined,
-    footer: entry.date || undefined,
-    category,
-    value: { kind: "entry", scope, entry },
+  const options = browseRows(shape).map((row) => {
+    if (row.kind === "entry")
+      return {
+        title: clip(`${row.entry.negative ? "✗" : "·"} ${row.entry.text}`),
+        // Only staleness goes inline; the date sits in the footer column. That
+        // makes an unverified fact the one thing that stands out in the list.
+        description: row.stale ? `unverified since ${row.entry.date.slice(0, 7)}` : undefined,
+        footer: row.entry.date || undefined,
+        category: row.group,
+        value: { kind: "entry", scope: row.scope, entry: row.entry },
+      }
+    if (row.kind === "topic")
+      return {
+        title: clip(`▸ ${row.topic.scope}/${row.topic.file}`),
+        description: row.topic.paths.length ? `auto-loads for ${row.topic.paths.join(", ")}` : row.topic.description || undefined,
+        footer: size(row.topic.bytes),
+        category: row.group,
+        value: { kind: "topic", topic: row.topic },
+      }
+    return { title: row.title, description: row.description, category: row.group, value: { kind: row.kind } }
   })
 
-  const options = []
-  for (const entry of userEntries) options.push(entryOption(entry, "user", "About you"))
-  for (const entry of globalEntries) options.push(entryOption(entry, "global", "Across projects"))
-  for (const entry of projectEntries) options.push(entryOption(entry, "project", projectName))
-  for (const topic of topics)
-    options.push({
-      title: clip(`▸ ${topic.scope}/${topic.file}`),
-      description: topic.paths.length ? `auto-loads for ${topic.paths.join(", ")}` : topic.description || undefined,
-      footer: size(topic.bytes),
-      category: "Topic files",
-      value: { kind: "topic", topic },
-    })
-
-  if (!options.length)
-    options.push({
-      title: "No memory recorded yet",
-      // Leads with the part that matters to someone seeing this for the first
-      // time: they do not have to do anything. No unmarked placeholders.
-      description: "Fills automatically — or type # to add one yourself",
-      category: "Getting started",
-      value: { kind: "help" },
-    })
-
-  options.push(
-    { title: "How memory works", description: "Capturing facts, and what # does", category: "Marginalia", value: { kind: "help" } },
-    { title: "Context cost", description: "What this costs you every turn", category: "Marginalia", value: { kind: "cost" } },
-    { title: "History", description: "What has been learned, in order", category: "Marginalia", value: { kind: "history" } },
-    { title: "Version", description: "Installed vs latest on npm", category: "Marginalia", value: { kind: "version" } },
-    { title: "Storage folder", description: "Where these files live on disk", category: "Marginalia", value: { kind: "path" } },
-  )
-
-  // Align the description column, but only across rows that have one — otherwise
-  // a single long entry would push every description off the right edge. The +2
+  // Align the description column, but only across rows that have one, or a
+  // single long entry would push every description off the right edge. The +2
   // is the gutter: without it the longest title butts straight into its own
   // description while every shorter row gets a wide gap.
   const described = options.filter((o) => o.description)
@@ -1398,21 +1453,15 @@ export function buildOptions({
 
   // DialogSelect cannot tell two structurally identical values apart and
   // highlights both rows at once. That bit the two help rows, and would equally
-  // bite two memory entries with the same text — the contradiction check only
+  // bite two memory entries with the same text: the contradiction check only
   // warns, so duplicates are possible. Values are never rendered, so a
   // positional id is free.
   return options.map((o, id) => ({ ...o, value: { ...o.value, id } }))
 }
 
-// Pure: the dialog title. Reports entries and context cost separately, because
-// "1.3KB" next to "no memory recorded yet" reads as a contradiction — almost all
-// of that weight is the protocol, not anything the user stored.
-export function menuTitle({ userEntries = [], globalEntries = [], projectEntries = [], topics = [], approxTokens = 0 } = {}) {
-  const entries = userEntries.length + globalEntries.length + projectEntries.length
-  const parts = [`${entries} ${entries === 1 ? "entry" : "entries"}`]
-  if (topics.length) parts.push(`${topics.length} ${topics.length === 1 ? "topic" : "topics"}`)
-  parts.push(`≈${approxTokens} tokens of context`)
-  return `Memory   ${parts.join("  ·  ")}`
+// Pure: the TUI dialog's title.
+export function menuTitle(shape = {}) {
+  return `Memory   ${menuParts(shape).join("  ·  ")}`
 }
 
 // Pure: where the injected block's tokens actually go. Measured with the same
@@ -1448,11 +1497,13 @@ export function costBreakdown({
   }
 }
 
-// `sections` is renderBlock's own report. When given, a section that does not
-// fit says how much of it is shown, because "49 entries" next to a cost that
-// only covers 30 of them would misstate both.
-export function formatCost(breakdown, projectName = "project", counts = {}, sections = null) {
-  const row = (label, tokens, note) => `  ${label.padEnd(16)}≈${String(tokens).padEnd(7)}${note ?? ""}`
+export const COST_FOOTNOTE = "Topic file bodies are not counted: they cost nothing until you read a file matching their paths."
+
+// Pure: the cost view's rows, the last one the total. `sections` is
+// renderBlock's own report. When given, a section that does not fit says how
+// much of it is shown, because "49 entries" next to a cost that only covers 30
+// of them would misstate both.
+export function costRows(breakdown, projectName = "project", counts = {}, sections = null) {
   const n = (k) => counts[k] ?? 0
   const entries = (k) => {
     const s = sections?.[k]
@@ -1462,24 +1513,36 @@ export function formatCost(breakdown, projectName = "project", counts = {}, sect
   const t = sections?.topics
   const files = t && t.listed < t.total ? `${t.listed} of ${n("topics")} files in full, ${t.named} by name` : `${n("topics")} ${n("topics") === 1 ? "file" : "files"}`
   return [
-    row("protocol", breakdown.protocol, "always injected — the rules that make"),
-    `  ${" ".repeat(16)}${" ".repeat(8)}the agent maintain memory at all`,
-    row("about you", breakdown.user, entries("user")),
-    row("across projects", breakdown.global, entries("global")),
-    row(projectName.slice(0, 15), breakdown.project, entries("project")),
-    row("topic index", breakdown.topics, files),
-    row("wrapper", breakdown.overhead, "headings and tags"),
-    `  ${"─".repeat(30)}`,
-    row("total", breakdown.total, "in every session, every turn"),
-    "",
-    "Topic file bodies are not counted — they cost nothing until you read",
-    "a file matching their paths.",
-  ].join("\n")
+    { label: "protocol", tokens: breakdown.protocol, note: "always injected: the rules that make the agent maintain memory at all" },
+    { label: "about you", tokens: breakdown.user, note: entries("user") },
+    { label: "across projects", tokens: breakdown.global, note: entries("global") },
+    { label: projectName, tokens: breakdown.project, note: entries("project") },
+    { label: "topic index", tokens: breakdown.topics, note: files },
+    { label: "wrapper", tokens: breakdown.overhead, note: "headings and tags" },
+    { label: "total", tokens: breakdown.total, note: "in every session, every turn" },
+  ]
+}
+
+export function formatCost(breakdown, projectName = "project", counts = {}, sections = null) {
+  const rows = costRows(breakdown, projectName, counts, sections)
+  const line = ({ label, tokens, note }) => {
+    const [first, ...rest] = wrap(note, 40).split("\n")
+    return [`  ${label.slice(0, 15).padEnd(16)}≈${String(tokens).padEnd(7)}${first}`, ...rest.map((l) => `${" ".repeat(26)}${l}`)]
+  }
+  return [...rows.slice(0, -1).flatMap(line), `  ${"─".repeat(30)}`, ...line(rows.at(-1)), "", wrap(COST_FOOTNOTE, 70)].join("\n")
+}
+
+// Pure: what the provenance view says in place of a session it cannot show,
+// or null when it has one.
+export function provenanceNote(entry, session) {
+  if (!entry.session) return "No source session recorded: added by hand, or before provenance was tracked."
+  if (!session) return `Session ${entry.session} is no longer in the database.`
+  return null
 }
 
 // Pure: the provenance detail shown when an entry is selected. `session` is a
-// normalised { title, created, directory } — callers map from the SDK
-// (Session.time.created) or from SQLite (session.time_created) — or null when
+// normalised { title, created, directory }, which callers map from the SDK
+// (Session.time.created) or from SQLite (session.time_created), or null when
 // the source conversation could not be resolved. `scope` only decides whether
 // the entry can look stale at all; user entries never do.
 export function formatProvenance(entry, session, now = new Date(), scope = "project", limits = LIMITS) {
@@ -1489,12 +1552,9 @@ export function formatProvenance(entry, session, now = new Date(), scope = "proj
     lines.push(`learned    ${entry.date}${stale ? "  (unverified since then)" : ""}`)
   }
   if (entry.agent) lines.push(`by         ${entry.agent}`)
-  if (!entry.session) {
-    lines.push("", "No source session recorded — added by hand, or before provenance was tracked.")
-    return lines.join("\n")
-  }
-  if (!session) {
-    lines.push("", `Session ${entry.session} is no longer in the database.`)
+  const note = provenanceNote(entry, session)
+  if (note) {
+    lines.push("", note)
     return lines.join("\n")
   }
   lines.push(`from       ${session.title || "(untitled session)"}`)
@@ -1507,7 +1567,7 @@ export function formatProvenance(entry, session, now = new Date(), scope = "proj
 export function renderPathScoped({ scope, file, paths, body, limit = LIMITS.pathScopedBytes }) {
   let content = String(body).trim()
   if (Buffer.byteLength(content, "utf8") > limit) {
-    content = content.slice(0, limit) + "\n… (truncated — memory_read for the rest)"
+    content = content.slice(0, limit) + "\n… (truncated; memory_read for the rest)"
   }
   return `<system-reminder>\nMemory for ${paths.join(", ")} (${scope}/${file}):\n${content}\n</system-reminder>`
 }

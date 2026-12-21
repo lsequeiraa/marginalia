@@ -1,9 +1,10 @@
 // Read-side filesystem access, shared by the CLI and the TUI plugin.
 //
-// The server plugin deliberately does not import this, even though it needs the
-// same git helper: the server must not block. It shares a process with every
-// session the server hosts, so it uses an async git helper of its own rather
-// than the synchronous one here.
+// The server plugin takes only the async helpers from here (manifest,
+// latestVersion), not the git ones, even though it needs the same git helper:
+// the server must not block. It shares a process with every session the server
+// hosts, so it uses an async git helper of its own rather than the synchronous
+// one here.
 import { execFileSync } from "node:child_process"
 import fs from "node:fs/promises"
 import os from "node:os"
